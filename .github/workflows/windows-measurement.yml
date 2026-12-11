@@ -453,19 +453,33 @@ jobs:
               "${APP_ARGV[@]}" > "$OUT/launcher.log" 2>&1 &
               ;;
             wintty)
-              WINTTY_CONFIG_DIR="$OUT/wintty-config"
-              mkdir -p "$WINTTY_CONFIG_DIR/wintty" "$OUT/wintty-state"
-              # The app's config parses `command` without a shell; use a forward-slash path so no
-              # backslash is read as an escape.
-              CMD_FWD="${WIN_COMMAND//\\//}"
-              printf 'command = powershell.exe -NoProfile -ExecutionPolicy Bypass -File %s\n' "$CMD_FWD" > "$WINTTY_CONFIG_DIR/wintty/config.wintty"
+              WINTTY_TEMP_ROOT_WIN="$(powershell -NoProfile -Command "\$p = Join-Path \$env:LOCALAPPDATA 'Temp'; Join-Path \$p ('wintty-terminfo-' + [guid]::NewGuid().ToString('N'))" | tr -d '\r\n')"
+              if [ -z "$WINTTY_TEMP_ROOT_WIN" ]; then echo "Wintty temp root was not created" >&2; exit 1; fi
+              WINTTY_TEMP_ROOT="$(cygpath -u "$WINTTY_TEMP_ROOT_WIN")"
+              mkdir -p "$WINTTY_TEMP_ROOT/wintty" "$WINTTY_TEMP_ROOT/state" "$WINTTY_TEMP_ROOT/sessiond/data" "$WINTTY_TEMP_ROOT/sessiond/logs" "$WINTTY_TEMP_ROOT/sessiond/bin"
+              cp -r "$RUNNER_TEMP/wintty/sessiond/." "$WINTTY_TEMP_ROOT/sessiond/bin/"
+              cp "$COMMAND_PATH" "$WINTTY_TEMP_ROOT/collect.ps1"
+              WINTTY_RUN_ID="$(jq -r '.runId' "$OUT/job-start.json")"
+              if ! printf '%s' "$WINTTY_RUN_ID" | grep -Eq '^[0-9a-f]{32}$'; then
+                echo "Invalid hosted run id for Wintty: $WINTTY_RUN_ID" >&2
+                exit 1
+              fi
+              WINTTY_COLLECT_FWD="${WINTTY_TEMP_ROOT_WIN//\\//}/collect.ps1"
+              printf 'command = powershell.exe -NoProfile -ExecutionPolicy Bypass -File %s\nwindows-single-instance = false\nquick-terminal-key = ctrl+shift+alt+f12\n' "$WINTTY_COLLECT_FWD" > "$WINTTY_TEMP_ROOT/wintty/config.wintty"
               APP_ARGV=("$RUNNER_TEMP/wintty/Wintty.exe")
               printf '%s\0' "${APP_ARGV[@]}" | node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" --app-argv > "$OUT/app-argv.json"
-              XDG_CONFIG_HOME="$(cygpath -w "$WINTTY_CONFIG_DIR")" \
+              TEMP="$WINTTY_TEMP_ROOT_WIN" \
+                TMP="$WINTTY_TEMP_ROOT_WIN" \
+                XDG_CONFIG_HOME="$WINTTY_TEMP_ROOT_WIN" \
                 WINTTY_TEST_CONFIG=1 \
-                WINTTY_STATE_BASE="$(cygpath -w "$OUT/wintty-state")" \
-                XDG_STATE_HOME="$(cygpath -w "$OUT/wintty-state/xdg-state")" \
-                XDG_CACHE_HOME="$(cygpath -w "$OUT/wintty-state/xdg-cache")" \
+                WINTTY_TEST_RUN_ID="$WINTTY_RUN_ID" \
+                WINTTY_STATE_BASE="$WINTTY_TEMP_ROOT_WIN\\state" \
+                WINTTY_SESSIOND_PIPE="\\\\.\\pipe\\winttyd-test-$WINTTY_RUN_ID" \
+                WINTTY_SESSIOND_DATA_DIR="$WINTTY_TEMP_ROOT_WIN\\sessiond\\data" \
+                WINTTY_SESSIOND_LOG_FILE="$WINTTY_TEMP_ROOT_WIN\\sessiond\\logs\\sessiond.log" \
+                WINTTY_SESSIOND_BIN_DIR="$WINTTY_TEMP_ROOT_WIN\\sessiond\\bin" \
+                XDG_STATE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-state" \
+                XDG_CACHE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-cache" \
                 "${APP_ARGV[@]}" > "$OUT/launcher.log" 2>&1 &
               ;;
             *) echo "Unknown Windows collection app: $APP_ID" >&2; exit 1 ;;
