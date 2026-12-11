@@ -1,0 +1,1900 @@
+/** Stored selection and projection for terminal observations. */
+import { existsSync, readFileSync } from "node:fs"
+import { isAbsolute, join } from "node:path"
+import type { AnalysisProgressReporter } from "./analysis-progress.ts"
+import {
+  aggregateCurrentResults,
+  type RollupCounts,
+  classifyResultMethod,
+  computeFeatureResults,
+  type FeatureResult,
+  type ProbeMethod,
+  type SuiteRelation,
+} from "./release-scope.ts"
+import { loadFeatures } from "@terminfo/catalog"
+import type { CensusContext } from "./full-census.ts"
+import {
+  isDefaultOf,
+  isSameSupplementPass,
+  MUX_DEFAULT_CONFIG,
+  READ_ALLOWED,
+  supplementOf,
+  verifyReadAllowedInForce,
+  type ContextSupplement,
+} from "./context-supplements.ts"
+import { cellLabel, loadReopenedCells, type ReopenedCell, type ReopenedMarker } from "./reopened-cells.ts"
+import {
+  REMOVE_DECLARED_ROW,
+  loadDeclaredUntestable,
+  type DeclaredMarker,
+  type DeclaredUntestableCell,
+} from "./declared-untestable.ts"
+import { applyDerived, DERIVED_ROWS, type DerivedMarker, type DerivedRow } from "./derived-cells.ts"
+import { applyAppOnly, catalogAppOnly } from "./app-only-cells.ts"
+import { APP_ONLY } from "./app-cells.ts"
+import type { AppOnlyDeclaration } from "@terminfo/catalog"
+import { applyHeld, HELD_NEGATIVES, supportedSuites, type HeldMarker } from "./held-negatives.ts"
+import { applyOuterAbsent, type OuterAbsentMarker } from "./mux-outer-demotion.ts"
+import type { CurrentTraceDocument, TraceIdentityRuleCheck } from "./run-trace.ts"
+import {
+  type ProbeResult,
+  type ProbeStatus,
+  type FeatureResultStatus,
+  type HistoricalRun,
+  type ObservationFrame,
+  type ProbeSubject,
+  type ProbeSuiteManifest,
+  type RunOrigin,
+  type RunDraft,
+  type UngradedDiagnostic,
+  type TextQualification,
+  type CollectorSelection,
+  type CollectorAttempt,
+  readCollectorSelection,
+  readCollectorAttempt,
+  isHarnessOutcome,
+  type HarnessOutcome,
+} from "@terminfo/probe-defs"
+import {
+  type LoadedRun,
+  type ProbeDigest,
+  type CollectorRuntime,
+  type RowTiming,
+  type RunTraceFacts,
+  isCaptureBound,
+  parseJsonStrict,
+  readProbeDigests,
+  readCollectorRuntime,
+  readRowTiming,
+} from "@terminfo/run-parser"
+import { NO_INPUT_ROUTE } from "../../packages/probe-defs/src/helpers.ts"
+import { DECIDED_STATUSES } from "./app-cells.ts"
+import { cellEntryHashes, suiteEntryHashes } from "./legacy-entry-hashes.ts"
+import {
+  currentIdentityRuleCheck,
+  identityRuleRevision,
+  loadStoredRuns,
+  RETAINED_ARTIFACT_KINDS,
+  verifyRetainedArtifact,
+  type RetainedArtifactKind,
+} from "../../packages/admin/corpus-placement.ts"
+const nonempty = (value: unknown): value is string => typeof value === "string" && value.length > 0
+function fail(path: string, message: string): never {
+  throw new Error(`${path}: ${message}`)
+}
+
+type ReadObservation = HistoricalRun["observations"][number]
+type ReadAssertion = HistoricalRun["assertions"][number]
+
+/** Created only for a digest-bound stored reference; mutable working inputs never have one. */
+interface RunTraceMemo {
+  value?: {
+    url: string
+    sha256: string
+    bytes: string
+    document: CurrentTraceDocument
+    captures: ReadonlyMap<string, string>
+  }
+}
+
+/** Selection facts only; run-owned evidence is read once when its public trace is built. */
+export type ProjectionRun = Pick<
+  LoadedRun,
+  | "path"
+  | "schemaVersion"
+  | "source"
+  | "runId"
+  | "sha256"
+  | "subject"
+  | "observers"
+  | "measuredAt"
+  | "suiteId"
+  | "probeHash"
+  | "sourceRevision"
+  | "catalogIds"
+  | "catalogEntrySha256"
+  | "probeExecution"
+  | "results"
+  | "screenshotRefs"
+  | "textSnapshotRefs"
+> & {
+  assertions: Array<Pick<ReadAssertion, "featureId" | "kind" | "assertionType">>
+  selection: CollectorSelection | undefined
+  /**
+   * Whether the recorded selection covers the cohort its own declared suite names for this subject kind
+   * (#34868). Undefined when the run records no selection or its suite is not on this build.
+   */
+  selectionCoversSuite?: boolean
+  attempt: CollectorAttempt | undefined
+  /** #39690: wall-stopped rows' timing (collector.rowTiming); undefined when the run records none. */
+  rowTiming?: ReadonlyMap<string, RowTiming>
+  /** #39690: each feature's probe digests (collector.probeDigests); undefined when the run records none. */
+  probeDigests?: ReadonlyMap<string, ProbeDigest>
+  collectorRuntime?: CollectorRuntime
+  screenRecord: string | undefined
+  outerApp?: Pick<NonNullable<LoadedRun["outerApp"]>, "subject">
+  readRaw: () => RunTraceFacts
+  /** Verified screenshot artifact reader for stored corpus runs; absent for synthetic in-memory runs. */
+  readArtifact?: (ref: string) => Buffer
+  /** Verified text-snapshot artifact reader for stored corpus runs; absent for synthetic in-memory runs. */
+  readTextArtifact?: (ref: string) => Buffer
+  traceMemo?: RunTraceMemo
+  /** Stored runs only: this build's identity-rule match (#34617). Working runs never carry it. */
+  identityRuleCheck?: TraceIdentityRuleCheck
+}
+
+/**
+ * Does a recorded selection cover the cohort its declared suite names (#34868)? Set membership, not counts:
+ * extra ids cannot hide a missing one, so 263 of 264 and a same-length wrong-id selection both refuse. The
+ * cohort is the run own suite manifest entry for its subject kind; there is no fallback to another suite.
+ */
+export function selectionCoversCohort(
+  selection: CollectorSelection | undefined,
+  cohort: readonly string[] | undefined,
+): boolean | undefined {
+  if (selection === undefined || cohort === undefined) return undefined
+  const selected = new Set(selection.ids)
+  return cohort.every((id) => selected.has(id))
+}
+
+/** #39690: the two harness records, absent when the run records none; a malformed one throws by name. */
+function withHarnessRecords(
+  raw: Readonly<Record<string, string>>,
+): Pick<ProjectionRun, "rowTiming" | "probeDigests" | "collectorRuntime"> {
+  const rowTiming = readRowTiming(raw)
+  const probeDigests = readProbeDigests(raw)
+  const collectorRuntime = readCollectorRuntime(raw)
+  return {
+    ...(rowTiming && { rowTiming }),
+    ...(probeDigests && { probeDigests }),
+    ...(collectorRuntime && { collectorRuntime }),
+  }
+}
+
+/** Static source equality is independent of whole-suite provenance and of the interpreter running the reader. */
+function sourceComparisonOf(
+  run: ProjectionRun,
+  featureId: string,
+  currentManifest?: ProbeSuiteManifest,
+): NonNullable<SelectedContextCell["sourceComparison"]> {
+  const execution = run.probeDigests?.get(featureId)?.execution
+  if (execution === undefined) return { state: "unknown", reason: "Collector execution was not recorded" }
+  const cited = run.probeExecution?.sha256[run.subject.kind]
+  if (cited === undefined) return { state: "unknown", reason: "Cited suite execution was not recorded" }
+  if (cited.state === "unknown") return { state: "unknown", reason: cited.reason }
+  if (cited.byProbe[featureId] !== execution) {
+    throw new Error(`${run.runId}: ${featureId} execution disagrees with its cited ${run.subject.kind} manifest`)
+  }
+  const current = currentManifest?.probeExecution?.sha256[run.subject.kind]
+  if (current === undefined) return { state: "unknown", reason: "Current source execution is not declared" }
+  if (current.state === "unknown") return { state: "unknown", reason: current.reason }
+  const target = current.byProbe[featureId]
+  if (target === undefined) return { state: "unknown", reason: "Current suite does not declare this probe's execution" }
+  const before = run.catalogEntrySha256?.[featureId]
+  const after = currentManifest?.catalogEntrySha256?.[featureId]
+  if (before === undefined || after === undefined) {
+    return { state: "unknown", reason: "Catalogue criterion identity was not recorded" }
+  }
+  if (before !== after) return { state: "changed", reason: "Catalogue criterion changed" }
+  if (execution !== target) return { state: "changed", reason: "Probe execution source changed" }
+  return { state: "current", reason: "Recorded probe execution and catalogue criterion match current source" }
+}
+
+/** Explicitly selected measured receipt; partial historical receipts cannot establish a full runtime match. */
+export interface CollectorRuntimeTarget {
+  name: "bun"
+  version: string
+  revision?: string
+  platform?: string
+  arch?: string
+  receiptPath: string
+  receiptSha256: string
+}
+
+const collectorRuntimeFields = ["name", "version", "revision", "platform", "arch"] as const
+
+function runtimeComparisonOf(
+  run: ProjectionRun,
+  target?: CollectorRuntimeTarget,
+): NonNullable<SelectedContextCell["runtimeComparison"]> {
+  const runtime = run.collectorRuntime
+  if (runtime && target) {
+    const differs = collectorRuntimeFields.filter((key) => target[key] !== undefined && runtime[key] !== target[key])
+    if (differs.length) {
+      return {
+        state: "differs",
+        detail: `Collector runtime: Bun ${runtime.version}; target Bun ${target.version}; ${differs.map((key) => `${key} ${runtime[key]} → ${target[key]}`).join(", ")}`,
+        target,
+      }
+    }
+    if (collectorRuntimeFields.some((key) => !target[key])) {
+      return {
+        state: "unknown",
+        detail: `Collector runtime: Bun ${runtime.version}, target not fully recorded`,
+        target,
+      }
+    }
+    return { state: "match", detail: `Collector runtime: Bun ${runtime.version}, matches target`, target }
+  }
+  return {
+    state: "unknown",
+    detail:
+      runtime === undefined
+        ? "Collector runtime: unknown (not recorded)"
+        : `Collector runtime: Bun ${runtime.version}, no target set`,
+    ...(target && { target }),
+  }
+}
+
+/**
+ * #39690 (@cto a6e0df03, f3daf139): an outcome that names our own instrument's limit rather than the terminal's
+ * behaviour. Only explicit codes count: the probe-defs NO_INPUT_ROUTE reason (#30723), and a probe-exceeded row whose
+ * recorded captures, at their median gap, fill at least 90% of its wall (collector.rowTiming). An overrun without that
+ * record, or whose captures stopped short, is a real result: the terminal may have hung.
+ */
+export type InstrumentLimit = "no-input-route" | "capture-bound"
+export function instrumentLimitOf(
+  run: Pick<ProjectionRun, "rowTiming">,
+  result: Pick<ProbeResult, "featureId" | "reason" | "harnessOutcome">,
+): InstrumentLimit | undefined {
+  if (result.reason === NO_INPUT_ROUTE) return "no-input-route"
+  if (result.harnessOutcome === "probe-exceeded" && isCaptureBound(run.rowTiming?.get(result.featureId))) {
+    return "capture-bound"
+  }
+  return undefined
+}
+
+/**
+ * Both runs record this feature's own-definition digest, and they agree (ruling 34691, per probe; @cto 997e1fcc). A v1
+ * record carries no own digest, so it holds nothing.
+ */
+function sameProbeDigest(
+  prior: Pick<ProjectionRun, "probeDigests">,
+  run: Pick<ProjectionRun, "probeDigests">,
+  featureId: string,
+): boolean {
+  const before = prior.probeDigests?.get(featureId)?.own
+  return before !== undefined && before === run.probeDigests?.get(featureId)?.own
+}
+
+/**
+ * Compare closures only within one algorithm. The hold stands on the unchanged own-definition algorithm;
+ * this diagnostic never promotes source freshness and cannot call a version transition a helper change.
+ */
+function helperComparison(
+  prior: ProjectionRun,
+  run: ProjectionRun,
+  featureId: string,
+): { kind: "changed" | "unknown"; detail: string } | undefined {
+  if (prior.probeHash === run.probeHash) return undefined
+  const before = prior.probeDigests?.get(featureId)
+  const after = run.probeDigests?.get(featureId)
+  if (before === undefined || after === undefined) return { kind: "unknown", detail: "closure not recorded" }
+  if (before.closureVersion !== after.closureVersion) {
+    return {
+      kind: "unknown",
+      detail: `closure algorithm ${before.closureVersion ?? 1} -> ${after.closureVersion ?? 1}`,
+    }
+  }
+  if (before.closure === after.closure) return undefined
+  return {
+    kind: "changed",
+    detail: `closure ${before.closure} at ${prior.sourceRevision} -> ${after.closure} at ${run.sourceRevision}`,
+  }
+}
+
+function compactRun(run: LoadedRun, readRaw: () => RunTraceFacts): ProjectionRun {
+  return {
+    path: run.path,
+    schemaVersion: run.schemaVersion,
+    source: run.source,
+    runId: run.runId,
+    sha256: run.sha256,
+    subject: run.subject,
+    ...(run.observers && { observers: [...run.observers] }),
+    measuredAt: run.measuredAt,
+    suiteId: run.suiteId,
+    probeHash: run.probeHash,
+    sourceRevision: run.sourceRevision,
+    catalogIds: run.catalogIds,
+    ...(run.catalogEntrySha256 && { catalogEntrySha256: run.catalogEntrySha256 }),
+    ...(run.probeExecution && { probeExecution: run.probeExecution }),
+    results: run.results,
+    screenshotRefs: run.screenshotRefs,
+    textSnapshotRefs: run.textSnapshotRefs,
+    assertions: run.assertions.map(({ featureId, kind, assertionType }) => ({ featureId, kind, assertionType })),
+    selection: readCollectorSelection(run.rawReplies),
+    attempt: readCollectorAttempt(run.rawReplies),
+    ...withHarnessRecords(run.rawReplies),
+    screenRecord: run.rawReplies["collector.geometry"],
+    readRaw,
+    ...(run.outerApp && { outerApp: { subject: run.outerApp.subject } }),
+  }
+}
+
+function projectionRun(run: LoadedRun | ProjectionRun): ProjectionRun {
+  // Explicit in-memory working inputs and pure projection callers own their raw input's lifetime.
+  return "readRaw" in run ? run : compactRun(run, () => run)
+}
+export interface SelectedCell extends ReadObservation {
+  conclusive: boolean
+  /** Same-run mapping failure, computed from retained evidence; absent when no assessment failed. */
+  textQualificationReason?: string
+  record: {
+    rawReply?: string
+    assertions: ReadAssertion[]
+    screenshot?: { url: string; sha256: string }
+    frames?: Array<{
+      role: ObservationFrame["role"]
+      label: string
+      capturedAt: number
+      /** Which read produced the frame. A text frame has no `url`: the site cannot render one yet. */
+      kind: "pixels" | "text-cells"
+      url?: string
+      sha256: string
+      sourceRef?: string
+    }>
+  }
+  chain: {
+    origin: RunOrigin
+    method: ReadObservation["assertionType"]
+    runId: string
+    runSha256: string
+    rawReplyRef?: string
+    screenshotRef?: string
+    sources?: string[]
+  }
+}
+
+export interface SelectedVersion {
+  schemaVersion: 1 | 2
+  runId: string
+  subject: ProbeSubject
+  observers?: string[]
+  measuredAt: string
+  suiteId: string
+  probeHash: string | null
+  suiteFreshness: string
+  /** The machine fact behind `suiteFreshness`: whether this run matches the tree or is older/partial. */
+  suiteRelation: SuiteRelation
+  suite: { observed: number; expected: number | null; complete: boolean; namedNotTested: number }
+  sourceRevision: string | null
+  sha256: string
+  /** The identity the run recorded for itself. Only its trace document publishes it. */
+  identity: LoadedRun["identity"]
+  /** Immutable run-owned witnesses; no derived assessment is stored here. */
+  textQualification?: TextQualification
+  cells: Record<string, SelectedCell>
+  v1: Record<string, boolean>
+  ungradedDiagnostics: {
+    label: "old callback result, unverified"
+    results: Record<string, UngradedDiagnostic>
+  }
+  reviews: Array<{ id: string; reviewer: string; reason: string; sources: string[] }>
+  counts: {
+    catalog: number
+    tested: number
+    notTested: number
+    conclusive: number
+    supported: number
+    unsupported: number
+  }
+  /** Named coverage records (a subset of counts.notTested) and their disjoint partition of the catalog. */
+  notTestedCoverage: {
+    named: Array<{ featureId: string; reason: "no-semantic-observable"; noObservable: string; rawReplyRef: string }>
+    measured: number
+    namedCount: number
+    remainder: number
+  }
+}
+
+/** One admission refusal the projection reports: a run it read but did not select, and why. */
+export interface SelectedExclusion {
+  readonly runId: string
+  /** The run document, as the content root names it (`probes-libs/...`), so the row stays portable. */
+  readonly path: string
+  readonly reason: string
+}
+
+/**
+ * A current row retains the collector's recorded grades and reasons. Required grading conditions,
+ * including Windows console-host ownership, are finalized before the run is stored.
+ */
+export interface CurrentSelectedVersion {
+  schemaVersion: 3 | 4
+  /** Recorded by schema 4; historical source absence remains absence. */
+  source?: RunDraft["source"]
+  runId: string
+  subject: ProbeSubject
+  observers?: string[]
+  measuredAt: string
+  suiteId: string
+  probeHash: string
+  sourceRevision: string
+  sha256: string
+  catalogIds: string[]
+  results: ProbeResult[]
+  selection: CollectorSelection | undefined
+  /** Whether the recorded selection covers the declared suite cohort (#34868); see ProjectionRun. */
+  selectionCoversSuite?: boolean
+  screenRecord: string | undefined
+  readRaw: () => RunTraceFacts
+  readArtifact?: (ref: string) => Buffer
+  readTextArtifact?: (ref: string) => Buffer
+  traceMemo?: RunTraceMemo
+  identityRuleCheck?: TraceIdentityRuleCheck
+  suiteRelation: SuiteRelation
+  suiteFreshness: string
+  counts: Record<ProbeStatus, number>
+  score: { supported: number; all: number }
+  complete: boolean
+}
+
+/**
+ * 34691: the last decided original a cross-suite harness refusal replaced, for display only. It refers to the original
+ * by run and result; its public reason resolves through the original mapping, never a copy here.
+ */
+export interface PriorDecision {
+  runId: string
+  resultId: string
+  /** The decided effective status it read: supported, unsupported or untestable. */
+  status: FeatureResultStatus
+  version: string
+  suiteId: string
+  measuredAt: string
+  /** Set when a reopened-cells row withdrew this historical grade: it is then never shown as a valid decision. */
+  reopened?: ReopenedMarker
+}
+
+/** A private view refers to the original result and its own run, never to a synthetic capture. */
+export interface SelectedContextCell {
+  origin: { runId: string; resultId: string }
+  run: ProjectionRun
+  result: ProbeResult
+  /** Populated after composition; missing historical execution is explicitly unknown, never suite equality. */
+  sourceComparison?: { state: "current" | "changed" | "unknown"; reason: string }
+  /** A separate measured-runtime comparison; never controls source badges or counts. */
+  runtimeComparison?: { state: "match" | "differs" | "unknown"; detail: string; target?: CollectorRuntimeTarget }
+  /** Environment groups are retained run metadata, outside the feature-result catalogue. */
+  featureResult?: FeatureResult
+  /**
+   * Set only when a context supplement (context-supplements.ts) read this cell. `filled`: the cell is the
+   * supplement's own result and run. `open`: the supplement gave no proof, so the default cell stays, with this reason.
+   * `noted`: a decided default cell keeps its status, reason and tests; the supplement's decided status is only a note
+   * (#33151, a supplement that declares notesDecided).
+   */
+  /**
+   * 34675 (@cto go-r2-1341): set only when a newer same-version, same-suite attempt's harness reading did not finish and
+   * this older decided cell was kept against it. It names the NEWEST such refused row; the cell's own origin, status
+   * and reason stay the older decision's. A later real replacement drops it, a later refusal replaces it.
+   */
+  refusedAttempt?: {
+    runId: string
+    resultId: string
+    measuredAt: string
+    harnessOutcome: HarnessOutcome
+    instrumentLimit?: InstrumentLimit
+  }
+  /**
+   * 34691 (@cto history-reframe-scope-1754): set only when a newer same-version attempt under ANOTHER suite placed a
+   * harness outcome over a decided cell. "Another suite" is tested as a different probeHash (priorDecisionOf); the
+   * same-probeHash case never gets here, because keptDecidedCell keeps the decided cell and names the refusal in
+   * `refusedAttempt`. The cell itself stays that newest refusal, current and open; this names the
+   * last decided original it replaced, shown only as dated history. Nothing that decides status reads it: not
+   * effective status, context joins, method composition, derived cells, totals or release qualification. A refusal
+   * after a refusal keeps it; a version change or a real result drops it; a same-suite keep uses `refusedAttempt`.
+   */
+  priorDecision?: PriorDecision
+  supplement?: { name: string; qualifier: string; runId: string; declaredDefault?: string } & (
+    | { filled: true }
+    | { filled: false; open: string }
+    | { filled: false; noted: ProbeResult["status"] }
+  )
+  /**
+   * Set only when a reopened-cells row (reopened-cells.ts, #33164) withdrew this cell's grade: the feature result reads
+   * probe-todo, while `result`, `run` and `origin` stay the witnessed original.
+   */
+  reopened?: ReopenedMarker
+  /**
+   * Set only when a declared-untestable row (declared-untestable.ts, @cto 82a54984) read this open cell: the feature
+   * result reads untestable by review, while `result`, `run` and `origin` stay the original. Never a grade.
+   */
+  declared?: DeclaredMarker
+  /**
+   * Set only when a declared pair (derived-cells.ts, #33019) read this cell from a decided-Unsupported parent in the
+   * same context: the feature result reads unsupported, while `result`, `run` and `origin` stay the child's own.
+   */
+  derived?: DerivedMarker
+  /**
+   * Set only on a library cell whose row declares App only (#38772): the cell reads App only and is uncounted, while
+   * `result`, `run` and `origin` stay exactly as measured.
+   */
+  appOnly?: { reason: string }
+  /**
+   * Set only when a held-negatives row (held-negatives.ts, #33034) found this negative unwitnessed: no run under the
+   * same suite reads the feature Supported, so the cell reads probe-invalid while `result` stays the original.
+   */
+  held?: HeldMarker
+  /**
+   * Set only when #39007's tightened-criterion rule replaced a decided verdict with the current suite's open
+   * reading (@cpo/term 2026-11-27): the feature result reads what this build's criterion gives (To do), while
+   * `result`, `run` and `origin` are the newer attempt, and this names the pass it superseded. Read by nothing
+   * that decides status; it exists so a page can say the row once read Supported under an older criterion.
+   */
+  supersededDecision?: {
+    runId: string
+    suiteId: string | null
+    measuredAt: string
+    status: FeatureResultStatus
+  }
+  /**
+   * Set only when the mux-input demotion (mux-outer-demotion.ts, #33665) read this cell: the mux measured Unsupported on
+   * an input row the placed outer terminal of the same version also reads Unsupported, so the feature result reads
+   * untestable while `result`, `run` and `origin` stay the measured original.
+   */
+  outerAbsent?: OuterAbsentMarker
+}
+
+/** An initialized draft can retain intent even when no measured subject or result exists. */
+export interface SelectedAttemptInput {
+  context: CensusContext
+  intendedSubject: Record<string, unknown>
+  runId: string
+  path: string
+  rawReplies: Record<string, string>
+}
+
+export interface SelectedContextAttempt {
+  runId: string
+  path: string
+  selection: CollectorSelection
+  attempt: CollectorAttempt | undefined
+  noOutputIds: string[]
+}
+
+export interface SelectedContextSummary {
+  contextKey: string
+  /** Shared physical context facts; absent for an unmeasured pre-start attempt. */
+  subject?: Omit<ProbeSubject, "version">
+  catalogIds: string[]
+  cells: Record<string, SelectedContextCell>
+  missingIds: string[]
+  contributingRunIds: string[]
+  attempts: SelectedContextAttempt[]
+  /** Every rollup bucket, including the derived disagreement bucket (@cto c3c2f885); never Supported. */
+  counts: RollupCounts
+  /** Cells counted in `counts.unsupported` only by derivation (#33019); never direct measurements. */
+  derivedIds: string[]
+  /** Library cells shown as App only (#38772); counted in `counts["app-only"]`, outside every denominator. */
+  appOnlyIds: string[]
+  /** Of `counts.untestable`, the cells a reviewed declaration made untestable (@cto b0d3cd4e condition 5). */
+  byReview: number
+  score: { supported: number; all: number }
+  /** Completeness of the recorded cell set, not a claim that a requested attempt completed. */
+  complete: boolean
+  /** Set only when a mux run's Unsupported input rows kept their reading: why, per run (#33665 condition 2). */
+  outerAbsentRefusals?: string[]
+}
+
+export interface SelectedProjection {
+  /** The canonical composed view for private and public consumers. */
+  contexts: Record<string, SelectedContextSummary>
+  versions: Record<string, CurrentSelectedVersion[]>
+  history: Record<string, CurrentSelectedVersion[]>
+  /**
+   * Working inputs stay private: an unadmitted run's original resolves here, keyed by the context it
+   * joins, never through `history`. Without this a composed row that cites a working run cannot name
+   * the run it was measured from (#33640).
+   */
+  workingOriginals: Record<string, CurrentSelectedVersion[]>
+  table: Readonly<Record<string, Readonly<Record<string, ProbeStatus>>>>
+  /** Archived assessment refusals followed by the current-run refusals this reading assessed. */
+  exclusions: SelectedExclusion[]
+  treeSuiteId: string
+}
+
+export type { TextQualificationAssessment } from "@terminfo/probe-defs"
+
+/** Read one parsed development run's recorded statuses without admission, selection or regrading. */
+export function classifyDevelopmentRun(run: LoadedRun): {
+  mode: "development"
+  runId: string
+  states: Record<string, ProbeStatus>
+} {
+  if ((run.schemaVersion !== 3 && run.schemaVersion !== 4) || !run.results) {
+    throw new Error(
+      `Development run ${run.runId} requires stored current results; use the historical reader for old runs`,
+    )
+  }
+  return {
+    mode: "development",
+    runId: run.runId,
+    states: Object.fromEntries(run.results.map((result) => [result.featureId, result.status])),
+  }
+}
+
+/**
+ * One Nix store-path matcher for build-provenance hashes that never change terminal configuration:
+ * - the frozen runner's own build hash (`terminfo-linux-runner/index.js`, 27929 D5), which changes with every suite;
+ * - a terminal binary's 32-character Nix store hash (`/nix/store/<hash>-<drv>/bin/<exe>`, #38544, @cto d394f157),
+ *   which changes on nixpkgs rebuilds of the exact same app version while package name, version, `/bin/<exe>`,
+ *   and every terminal flag stay identical (raw runs and binary sha256 retain full provenance).
+ */
+const NIX_STORE_HASH_RE =
+  /\/nix\/store\/([a-z0-9]+)-(?:(terminfo-linux-runner\/index\.js)|([A-Za-z0-9._+-]+\/bin\/[A-Za-z0-9._+-]+))/g
+
+function binaryStoreHash(config: string | null | undefined): string {
+  if (typeof config !== "string") return ""
+  for (const match of config.matchAll(NIX_STORE_HASH_RE)) {
+    const [, hash, runner, binary] = match
+    if (!runner && binary && hash && hash.length === 32) return hash
+  }
+  return ""
+}
+
+/**
+ * Strip apparatus and Nix build-provenance hashes wherever a config string enters a context key
+ * (#27929 D5, #33543 @cto 22819c2f, #38544 @cto d394f157). Keeps package name, version, `/bin/<exe>`,
+ * every terminal flag, and `tcp:` addresses intact; normalizes historical `app:`/`headless:` prefixes.
+ */
+export function maskStoreHashes(config: string | null): string | null
+export function maskStoreHashes(config: unknown): unknown
+export function maskStoreHashes(config: unknown): unknown {
+  return typeof config === "string"
+    ? config
+        .replace(NIX_STORE_HASH_RE, (match, hash: string, runner: string | undefined, binary: string | undefined) => {
+          if (runner) return "<terminfo-linux-runner>"
+          if (binary && hash.length === 32) return `/nix/store/<hash>-${binary}`
+          return match
+        })
+        .replace(/(--listen-on[ =]unix:)\S+/g, "$1<socket>")
+        // Only the kind positions of an actual reviewed context key are historical vocabulary.
+        .replace(/^(app|headless):([^@]+)@\["\1",/, (_prefix, kind: string, id: string) => {
+          const canonical = kind === "app" ? "term" : "lib"
+          return `${canonical}:${id}@["${canonical}",`
+        })
+    : config
+}
+
+const contextKey = (t: ProbeSubject): string =>
+  JSON.stringify([t.kind, t.id, t.os, t.osVersion, t.outerTerminal, t.mux, maskStoreHashes(t.config), t.permissions])
+
+/**
+ * Distinct contexts per `<kind>:<id>` across the given runs: the group size `projectedContextKey` keys by.
+ * Count over EVERY run the corpus holds for the target, legacy and current, and pass the one result to
+ * both projections; a projection counting its own runs keys one context two ways (30661).
+ */
+export function countContexts(runs: readonly Pick<LoadedRun, "subject">[]): Map<string, Set<string>> {
+  const counts = new Map<string, Set<string>>()
+  for (const run of runs) {
+    const stem = `${run.subject.kind}:${run.subject.id}`
+    const contexts = counts.get(stem) ?? new Set<string>()
+    contexts.add(contextKey(run.subject))
+    counts.set(stem, contexts)
+  }
+  return counts
+}
+
+/**
+ * The key one run's context carries in the projection: the bare `<kind>:<id>` while its group has ONE
+ * context, and `<kind>:<id>@<context>` once the group carries more, so a multi-context tie never hides
+ * behind an id-level key. The group spans every run of the target, legacy and current, so one context
+ * carries one key in `contexts` and in historical groups (30661). Tests build fixtures through
+ * this function, never a hand-copied shape.
+ */
+export function projectedContextKey(subject: ProbeSubject, contextCount: number): string {
+  const stem = `${subject.kind}:${subject.id}`
+  return contextCount === 1 ? stem : `${stem}@${contextKey(subject)}`
+}
+
+/**
+ * The admitted context key of every accepted subject, from the projection's own `versions`: the map a working input
+ * is keyed through, so a working run never renames an admitted key.
+ */
+export function admittedContextKeys(
+  versions: Readonly<Record<string, readonly Pick<CurrentSelectedVersion, "subject">[]>>,
+): Map<string, string> {
+  return new Map(
+    Object.entries(versions).flatMap(([key, rows]) =>
+      rows.map((version) => [contextKey(version.subject), key] as const),
+    ),
+  )
+}
+
+/**
+ * The context key a WORKING (unadmitted) run takes: an admitted subject keeps its admitted key, and a working-only
+ * context takes the existing qualified form (the multi-context branch), even when it is the only working context for
+ * its target. The composed view and the preview's hourly raw view both key working runs through this one rule.
+ */
+export function workingSubjectKey(admitted: ReadonlyMap<string, string>, subject: ProbeSubject): string {
+  return admitted.get(contextKey(subject)) ?? projectedContextKey(subject, 2)
+}
+
+/** The one app-version order: the projection's baseline choice and the site's context pick both use it. */
+export const versionCompare = (a: string, b: string): number => a.localeCompare(b, undefined, { numeric: true })
+
+interface SupplementInput {
+  run: ProjectionRun
+  supplement: ContextSupplement
+  /** The default context's projected key: the only context this supplement may read into. */
+  contextKey: string
+}
+
+/**
+ * Read current execution results without applying later feature interpretations or grading.
+ * `archivedExclusions` are the frozen refusals of legacy runs (#30759 AC3); they lead the published
+ * list, and refusals this reading assesses for schema-3 or schema-4 runs are appended after them.
+ */
+export function projectResults(
+  inputRuns: readonly (LoadedRun | ProjectionRun)[],
+  catalogIds: readonly string[],
+  policy: {
+    currentProbeHash: string
+    currentManifest?: ProbeSuiteManifest
+    collectorRuntimeTarget?: CollectorRuntimeTarget
+    textSnapshots?: ReadonlyMap<string, Uint8Array>
+    workingRuns?: readonly LoadedRun[]
+    workingAttempts?: readonly SelectedAttemptInput[]
+    log?: (line: string) => void
+    /** Cells whose grade a ruling withdrew (content/reopened-cells.json); loadSelectedResults always passes them. */
+    reopened?: readonly ReopenedCell[]
+    /** Open cells reviewed as untestable (content/declared-untestable.json); loadSelectedResults always passes them. */
+    declared?: readonly DeclaredUntestableCell[]
+    /** Declared derived rows; absent means the one table, DERIVED_ROWS (#33019, #38772). */
+    derived?: readonly DerivedRow[]
+    /** App only rows (#38772); absent means the catalogue's own declarations, content/features.json `appOnly`. */
+    appOnly?: ReadonlyMap<string, AppOnlyDeclaration>
+    /**
+     * Each suite's per-row catalogue entry hashes (#39007): the test for "this build's criterion for the row
+     * changed". Absent means no suite can say a criterion changed, so no decided cell is ever superseded.
+     */
+    entryHashes?: (suiteId: string, runId: string) => Readonly<Record<string, string>> | undefined
+    onProgress?: (completed: number, total: number) => void
+  },
+  archivedExclusions: readonly SelectedExclusion[],
+): SelectedProjection {
+  const runs = inputRuns.map(projectionRun)
+  if (!nonempty(policy.currentProbeHash)) throw new Error("currentProbeHash is required")
+  checkReopenedWitnesses(policy.reopened ?? [], runs)
+  // 30661: the context count is per target across every run the projection read, so a context key is
+  // qualified exactly as the runs measured it rather than as whichever runs are current today.
+  // 33119: a context supplement is never a context, so it is set aside before any context is counted or keyed.
+  const supplementRuns = runs.filter((run) => supplementOf(run.subject) !== undefined)
+  const contextRuns = runs.filter((run) => supplementOf(run.subject) === undefined)
+  // #33151: a Linux mux run is the launcher's default config or a declared supplement; any third config would read as
+  // a default context, so it is refused by name.
+  for (const run of contextRuns) {
+    const { kind, id, os, config } = run.subject
+    if (kind === "mux" && os === "linux" && !isDefaultOf(run.subject, run.subject)) {
+      throw new Error(
+        `${run.runId}: mux ${id} records config ${JSON.stringify(config)}, which is neither the default ${MUX_DEFAULT_CONFIG} nor a declared context supplement`,
+      )
+    }
+  }
+  const contexts = countContexts(contextRuns)
+  const currentRuns = contextRuns.filter((run) => run.schemaVersion === 3 || run.schemaVersion === 4)
+  const ids = new Set<string>()
+  for (const run of runs) {
+    if (ids.has(run.runId)) throw new Error(`duplicate runId ${run.runId}`)
+    ids.add(run.runId)
+  }
+  const projection: SelectedProjection = {
+    contexts: {},
+    versions: {},
+    history: {},
+    workingOriginals: {},
+    table: {},
+    exclusions: archivedExclusions.map((row) => ({ ...row })),
+    treeSuiteId: policy.currentProbeHash,
+  }
+  const table: Record<string, Record<string, ProbeStatus>> = {}
+  const acceptedRuns: ProjectionRun[] = []
+  const baselineRunIds: string[] = []
+  const historyVersion = (run: ProjectionRun, recordTable = true): CurrentSelectedVersion => {
+    if (!run.results || !run.catalogIds || !run.probeHash || !run.sourceRevision) {
+      throw new Error(`Current run ${run.runId} lacks its sealed execution contract`)
+    }
+    const results = run.results
+    const aggregate = aggregateCurrentResults(results, run.catalogIds)
+    const counts = aggregate.counts
+    const states = Object.fromEntries(results.map((result) => [result.featureId, result.status]))
+    if (recordTable) table[run.runId] = states
+    const { suiteRelation, suiteFreshness } = suiteRelationOf(run.probeHash, policy.currentProbeHash)
+    const version: CurrentSelectedVersion = {
+      schemaVersion: run.schemaVersion as 3 | 4,
+      ...(run.schemaVersion === 4 ? { source: run.source } : {}),
+      runId: run.runId,
+      subject: run.subject,
+      ...(run.observers && { observers: [...run.observers] }),
+      measuredAt: run.measuredAt,
+      suiteId: run.suiteId,
+      probeHash: run.probeHash,
+      sourceRevision: run.sourceRevision,
+      sha256: run.sha256,
+      catalogIds: [...run.catalogIds],
+      // Preserve the parser's result objects: its private historical facts are keyed by identity.
+      results,
+      suiteRelation,
+      selection: run.selection,
+      ...(run.selectionCoversSuite !== undefined && { selectionCoversSuite: run.selectionCoversSuite }),
+      screenRecord: run.screenRecord,
+      readRaw: run.readRaw,
+      ...(run.readArtifact && { readArtifact: run.readArtifact }),
+      ...(run.readTextArtifact && { readTextArtifact: run.readTextArtifact }),
+      ...(run.traceMemo && { traceMemo: run.traceMemo }),
+      ...(run.identityRuleCheck && { identityRuleCheck: run.identityRuleCheck }),
+      suiteFreshness,
+      counts,
+      // D132 B (#30917): numerator and denominator come from the ONE fold, so both cover the same
+      // graded ids (264 for a current 273-row run). Never recompute either from the raw catalogue.
+      score: { supported: aggregate.supported, all: aggregate.denominator },
+      complete: aggregate.complete,
+    }
+    return version
+  }
+  for (const run of currentRuns) {
+    const version = historyVersion(run)
+    const stem = `${run.subject.kind}:${run.subject.id}`
+    const key = projectedContextKey(run.subject, contexts.get(stem)?.size ?? 0)
+    ;(projection.history[key] ??= []).push(version)
+    acceptedRuns.push(run)
+    ;(projection.versions[key] ??= []).push(version)
+  }
+  // A supplement joins its default context's history (so its cell's origin resolves) and the per-run table, never
+  // `versions` or the context count. Without exactly one default context to supplement, it fills nothing.
+  const supplements: SupplementInput[] = []
+  for (const run of supplementRuns) {
+    const supplement = supplementOf(run.subject)
+    if (!supplement || run.schemaVersion !== 4) continue
+    const defaultRuns = acceptedRuns.filter((candidate) => isDefaultOf(candidate.subject, run.subject))
+    const keyOf = (candidate: Pick<ProjectionRun, "subject">) =>
+      projectedContextKey(
+        candidate.subject,
+        contexts.get(`${candidate.subject.kind}:${candidate.subject.id}`)?.size ?? 0,
+      )
+    let defaults = [...new Set(defaultRuns.map(keyOf))]
+    if (defaults.length > 1) {
+      defaults = [...new Set(defaultRuns.filter((candidate) => isSameSupplementPass(candidate, run)).map(keyOf))]
+    }
+    const [key] = defaults
+    if (defaults.length !== 1 || !key) {
+      policy.log?.(
+        `supplement ${run.runId} (${supplement.name}) has ${defaults.length} default contexts; it fills nothing`,
+      )
+      continue
+    }
+    ;(projection.history[key] ??= []).push(historyVersion(run))
+    supplements.push({ run, supplement, contextKey: key })
+  }
+  const rank = (version: CurrentSelectedVersion): number => (version.suiteRelation === "tree" ? 1 : 0)
+  for (const [key, versions] of Object.entries(projection.versions)) {
+    versions.sort(
+      (a, b) =>
+        versionCompare(b.subject.version, a.subject.version) ||
+        rank(b) - rank(a) ||
+        Date.parse(b.measuredAt) - Date.parse(a.measuredAt) ||
+        b.runId.localeCompare(a.runId),
+    )
+    // Original versions retain their display order. Only an explicit historical baseline supplies
+    // untouched cells; selected attempts are folded independently by their recorded start below.
+    const baseline = versions.find((version) => version.selection === undefined)
+    if (baseline) baselineRunIds.push(baseline.runId)
+    const unique = versions.filter(
+      (version, index) => versions.findIndex((entry) => entry.subject.version === version.subject.version) === index,
+    )
+    projection.versions[key] = unique
+  }
+  const admitted = admittedContextKeys(projection.versions)
+  const workingRuns = (policy.workingRuns ?? []).map(projectionRun)
+  for (const run of workingRuns) {
+    // A working run keeps its admitted subject's key, so its original resolves under the same context
+    // the composed row cites. It never enters `table`, `versions` or `history`.
+    const key = workingSubjectKey(admitted, run.subject)
+    ;(projection.workingOriginals[key] ??= []).push(historyVersion(run, false))
+  }
+  return {
+    ...projection,
+    table,
+    contexts: composeContextSummaries(
+      acceptedRuns,
+      baselineRunIds,
+      workingRuns,
+      policy.workingAttempts ?? [],
+      catalogIds,
+      admitted,
+      policy.log,
+      supplements,
+      policy.reopened ?? [],
+      policy.derived ?? DERIVED_ROWS,
+      policy.declared ?? [],
+      policy.onProgress,
+      policy.appOnly ?? catalogAppOnly(),
+      policy.entryHashes,
+      policy.currentManifest,
+      policy.collectorRuntimeTarget,
+    ),
+  }
+}
+
+/** Every witness of a reopened row is a run the projection read, citing the row's feature at that assertion index. */
+function checkReopenedWitnesses(rows: readonly ReopenedCell[], runs: readonly ProjectionRun[]): void {
+  const byId = new Map(runs.map((run) => [run.runId, run]))
+  for (const row of rows) {
+    for (const { runId, assertionIndex } of row.witnesses) {
+      const run = byId.get(runId)
+      if (!run) throw new Error(`Reopened cell ${cellLabel(row)} cites witness run ${runId}, which is not placed`)
+      const assertion = run.assertions[assertionIndex]
+      if (assertion?.featureId !== row.featureId) {
+        throw new Error(
+          `Reopened cell ${cellLabel(row)} cites ${runId} assertion ${assertionIndex}, which is ${
+            assertion ? `for ${assertion.featureId}` : "absent"
+          }`,
+        )
+      }
+    }
+  }
+}
+
+/**
+ * Read the reopened rows into one context's cells (#33164). A row whose cell this context grades as the row's withdrawn
+ * grade reopens it: the feature result reads probe-todo with the row's words; result, run and origin stay. A
+ * remeasured row whose cell is graded under a suite it does not name is stale and throws.
+ */
+function applyReopened(
+  contextKey: string,
+  cells: Record<string, SelectedContextCell>,
+  subject: ProbeSubject | undefined,
+  rows: readonly ReopenedCell[],
+  applied: Set<ReopenedCell>,
+): void {
+  if (!subject) return
+  for (const row of rows) {
+    if (row.kind !== subject.kind || row.id !== subject.id || row.os !== subject.os) continue
+    const cell = cells[row.featureId]
+    const featureResult = cell?.featureResult
+    if (!cell) continue
+    if (featureResult?.status !== row.graded) {
+      // 34691: the row withdraws the grade this cell shows only as history, so that history is qualified, never shown
+      // as a valid decision. A remeasured row naming other suites leaves it unmatched, and the check below throws.
+      const history = cell.priorDecision
+      if (
+        history?.status === row.graded &&
+        (row.exit.kind !== "remeasured" || row.exit.suiteIds.includes(history.suiteId))
+      ) {
+        cells[row.featureId] = {
+          ...cell,
+          priorDecision: {
+            ...history,
+            reopened: { reason: row.reason, reopenedOn: row.reopenedOn, exit: row.exit.kind },
+          },
+        }
+        applied.add(row)
+      }
+      continue
+    }
+    if (row.exit.kind === "remeasured" && !row.exit.suiteIds.includes(cell.run.suiteId)) {
+      throw new Error(
+        `Reopened cell ${cellLabel(row)} is graded ${row.graded} in ${contextKey} by run ${cell.run.runId} under suite ${cell.run.suiteId}, which the row does not name; it was re-measured, so delete the row`,
+      )
+    }
+    cells[row.featureId] = {
+      ...cell,
+      featureResult: { ...featureResult, status: "probe-todo", strength: null },
+      reopened: { reason: row.reason, reopenedOn: row.reopenedOn, exit: row.exit.kind },
+    }
+    applied.add(row)
+  }
+}
+
+/**
+ * #39007 (@cpo/term 2026-11-27): a pass graded under a criterion this build has since tightened is not a decided
+ * result. When a newer attempt on the cell did not decide it, the row's catalogue entry differs between the two
+ * suites, and the versions match, the verdict no longer publishes: the feature result reads To do and the superseded
+ * verdict is kept as history. Every other unfinished attempt leaves the decided cell alone.
+ */
+function tightenedSupersedes(
+  run: ProjectionRun,
+  featureId: string,
+  cell: SelectedContextCell,
+  entryHashes: ((suiteId: string, runId: string) => Readonly<Record<string, string>> | undefined) | undefined,
+): SelectedContextCell | null {
+  const featureResult = cell.featureResult
+  if (!entryHashes || !featureResult) return null
+  const status = featureResult.status
+  if (!DECIDED_STATUSES.has(status)) return null
+  if (cell.run.subject.version !== run.subject.version) return null
+  const priorSuite = cell.run.probeHash
+  if (!priorSuite || !run.probeHash || priorSuite === run.probeHash) return null
+  if (Date.parse(run.measuredAt) <= Date.parse(cell.run.measuredAt)) return null
+  const before = entryHashes(priorSuite, cell.run.runId)?.[featureId]
+  const after = entryHashes(run.probeHash, run.runId)?.[featureId]
+  // A suite that records no entry hash cannot say the criterion changed: the decided cell stands.
+  if (!before || !after || before === after) return null
+  return {
+    ...cell,
+    featureResult: { ...featureResult, status: "probe-todo", strength: null },
+    supersededDecision: {
+      runId: cell.origin.runId,
+      suiteId: cell.run.suiteId,
+      measuredAt: cell.run.measuredAt,
+      status,
+    },
+  }
+}
+
+/**
+ * #39007: withdraw every decided cell a newer attempt left undecided, using the rule on `tightenedSupersedes`. The
+ * attempt sets are `noOutputIds`: rows the run selected and emitted no result for, which includes a run that started
+ * and crashed partway, and a recorded selection with no recorded attempt. Such a run withdraws the decided cells of
+ * the rows it selected; a row it never selected, an unchanged entry hash, a version mismatch, or an attempt older
+ * than the verdict leaves the decided cell alone.
+ */
+function applySuperseded(
+  cells: Record<string, SelectedContextCell>,
+  attempts: readonly SelectedContextAttempt[],
+  candidates: readonly ProjectionRun[],
+  entryHashes: ((suiteId: string, runId: string) => Readonly<Record<string, string>> | undefined) | undefined,
+): string[] {
+  const said: string[] = []
+  if (!entryHashes) return said
+  const runs = new Map(candidates.map((run) => [run.runId, run]))
+  for (const attempt of attempts) {
+    const run = runs.get(attempt.runId)
+    if (!run?.probeHash) continue
+    for (const featureId of attempt.noOutputIds) {
+      const cell = cells[featureId]
+      if (!cell) continue
+      const superseded = tightenedSupersedes(run, featureId, cell, entryHashes)
+      if (!superseded) continue
+      cells[featureId] = superseded
+      said.push(
+        `superseded ${run.subject.id} ${featureId}: ${superseded.supersededDecision?.status} under suite ${String(superseded.supersededDecision?.suiteId).slice(0, 12)} no longer publishes; the criterion changed and run ${run.runId.slice(0, 8)} did not decide it`,
+      )
+    }
+  }
+  return said
+}
+
+/**
+ * Read the declared-untestable rows into one context's cells (@cto 82a54984 (c), b0d3cd4e). A row covers every context
+ * of its app on its OS. Its cell must read PROBE TODO: then the feature result reads untestable with the row's words,
+ * and result, run and origin stay. A measured cell, a probe's own Untestable, a probe defect (PROBE INVALID, PROBE
+ * CONFLICT), a reopened cell or a missing cell throws naming the row: a measured result always beats a declaration.
+ * A row with replacesInvalid (#33774, @cto b8b75cbc) reads only cells measured by its named runs, which must read PROBE
+ * INVALID at its exact version; another run's cell is not the row's and keeps its own reading (the context join lets
+ * one decided context win), so a rerun leaves the row matching nothing and the unmatched check throws: re-tested.
+ */
+function applyDeclared(
+  contextKey: string,
+  cells: Record<string, SelectedContextCell>,
+  subject: ProbeSubject | undefined,
+  rows: readonly DeclaredUntestableCell[],
+  applied: Set<DeclaredUntestableCell>,
+  log?: (line: string) => void,
+): void {
+  if (!subject) return
+  for (const row of rows) {
+    if (row.kind !== subject.kind || row.id !== subject.id || row.os !== subject.os) continue
+    const cell = cells[row.featureId]
+    const featureResult = cell?.featureResult
+    const status = cell?.reopened ? "reopened" : (featureResult?.status ?? "missing")
+    const replaces = row.replacesInvalid
+    if (replaces && cell && !replaces.runs.includes(cell.run.runId)) continue
+    if (replaces && cell && featureResult && status === "probe-todo") {
+      throw new Error(
+        `Declared-untestable cell ${cellLabel(row)} reads probe-todo in ${contextKey} (run ${cell.run.runId}), but the row ` +
+          "replaces PROBE INVALID, so a TODO cell takes a plain row: drop replacesInvalid",
+      )
+    }
+    if (replaces && cell && featureResult && status === "probe-invalid") {
+      if (cell.run.subject.version !== replaces.version) {
+        throw new Error(
+          `Declared-untestable cell ${cellLabel(row)} reads probe-invalid in ${contextKey} (run ${cell.run.runId}, version ` +
+            `${cell.run.subject.version}); the row replaces PROBE INVALID only at version ${replaces.version}: ${REMOVE_DECLARED_ROW}`,
+        )
+      }
+    } else if (!cell || !featureResult || status !== "probe-todo") {
+      throw new Error(
+        `Declared-untestable cell ${cellLabel(row)} reads ${status} in ${contextKey}${
+          cell ? ` (run ${cell.run.runId})` : ""
+        }; a probe result beats a declaration, so ${REMOVE_DECLARED_ROW}`,
+      )
+    }
+    cells[row.featureId] = {
+      ...cell,
+      featureResult: { ...featureResult, status: "untestable", strength: null },
+      declared: { reason: row.reason, testableIf: row.testableIf, reviewedOn: row.reviewedOn },
+    }
+    applied.add(row)
+    log?.(`declared untestable by review: ${contextKey}/${row.featureId} (row ${cellLabel(row)})`)
+  }
+}
+
+/** One composition within projectResults; all immutable public run objects remain separate. */
+function compareContextAttempts(
+  a: Pick<SelectedContextAttempt, "runId" | "attempt">,
+  b: Pick<SelectedContextAttempt, "runId" | "attempt">,
+): number {
+  const left = a.attempt?.startedAt
+  const right = b.attempt?.startedAt
+  if (left === undefined || right === undefined) {
+    return left === right ? a.runId.localeCompare(b.runId) : left === undefined ? 1 : -1
+  }
+  return Date.parse(left) - Date.parse(right) || a.runId.localeCompare(b.runId)
+}
+
+/**
+ * The one suite comparison: a run on the tree's probe hash is "tree", any other is "older". Its label
+ * (`older suite <hash>`) is what the site shows and what the selection file carries (33109).
+ */
+export function suiteRelationOf(
+  probeHash: string,
+  treeSuiteId: string,
+): { suiteRelation: SuiteRelation; suiteFreshness: string } {
+  const suiteRelation: SuiteRelation = probeHash === treeSuiteId ? "tree" : "older"
+  return { suiteRelation, suiteFreshness: `${suiteRelation} suite ${probeHash}` }
+}
+
+/** Resolve one immutable original within its canonical context; working inputs stay private. */
+export function originalRunFor<T extends Pick<CurrentSelectedVersion, "runId">>(
+  projection: {
+    history: Readonly<Record<string, readonly T[]>>
+    workingOriginals?: Readonly<Record<string, readonly T[]>>
+  },
+  contextKey: string,
+  runId: string,
+): T {
+  const run =
+    projection.history[contextKey]?.find((original) => original.runId === runId) ??
+    projection.workingOriginals?.[contextKey]?.find((original) => original.runId === runId)
+  if (!run) {
+    throw new Error(
+      `Context ${contextKey} names missing original run ${runId}: it is in neither the admitted history nor this read's working inputs`,
+    )
+  }
+  return run
+}
+
+function composeContextSummaries(
+  acceptedRuns: readonly ProjectionRun[],
+  baselineRunIds: readonly string[],
+  workingRuns: readonly ProjectionRun[],
+  workingAttempts: readonly SelectedAttemptInput[],
+  catalogIds: readonly string[],
+  contextKeys: ReadonlyMap<string, string>,
+  log?: (line: string) => void,
+  supplements: readonly SupplementInput[] = [],
+  reopened: readonly ReopenedCell[] = [],
+  derivedPairs: readonly DerivedRow[] = DERIVED_ROWS,
+  declared: readonly DeclaredUntestableCell[] = [],
+  onProgress?: (completed: number, total: number) => void,
+  appOnlyRows: ReadonlyMap<string, AppOnlyDeclaration> = catalogAppOnly(),
+  entryHashes?: (suiteId: string, runId: string) => Readonly<Record<string, string>> | undefined,
+  currentManifest?: ProbeSuiteManifest,
+  collectorRuntimeTarget?: CollectorRuntimeTarget,
+): Record<string, SelectedContextSummary> {
+  const reopenedApplied = new Set<ReopenedCell>()
+  const declaredApplied = new Set<DeclaredUntestableCell>()
+  const runsById = new Map<string, ProjectionRun>()
+  for (const run of [...acceptedRuns, ...workingRuns]) {
+    // A pass may cite its original draft and its sealed admitted snapshot: one run, different
+    // envelopes. Keep the admitted immutable owner; both input paths remain report evidence.
+    if (!runsById.has(run.runId)) runsById.set(run.runId, run)
+  }
+  const runs = [...runsById.values()]
+  const heldWitnesses = supportedSuites(runs, HELD_NEGATIVES)
+  const baselineIds = new Set(baselineRunIds)
+  const workingIds = new Set(workingRuns.map((run) => run.runId))
+  // Working inputs cannot rename an admitted key; see workingSubjectKey.
+  const keyFor = (run: ProjectionRun): string => workingSubjectKey(contextKeys, run.subject)
+  const groups = new Map<string, ProjectionRun[]>()
+  for (const run of runs) {
+    const key = keyFor(run)
+    groups.set(key, [...(groups.get(key) ?? []), run])
+  }
+  const attemptsByContext = new Map<string, SelectedAttemptInput[]>()
+  for (const input of workingAttempts) {
+    const declared = input.context
+    const matches = [...groups].filter(([, candidates]) =>
+      candidates.some((run) => {
+        if (run.subject.kind !== declared.kind || run.subject.id !== declared.terminalId) return false
+        if (declared.kind !== "lib" && run.subject.os !== declared.os) return false
+        return Object.entries(input.intendedSubject).every(
+          ([key, value]) => value === undefined || run.subject[key as keyof ProbeSubject] === value,
+        )
+      }),
+    )
+    const explicit = matches.filter(([, candidates]) => candidates.some((run) => workingIds.has(run.runId)))
+    const candidates = explicit.length > 0 ? explicit : matches
+    // Unmeasured or ambiguous configurations retain the declared context; no subject is invented.
+    const [only] = candidates
+    const key = candidates.length === 1 && only ? only[0] : declared.context
+    if (!groups.has(key)) groups.set(key, [])
+    attemptsByContext.set(key, [...(attemptsByContext.get(key) ?? []), input])
+  }
+  const summaries: Record<string, SelectedContextSummary> = {}
+  let composedContexts = 0
+  for (const [contextKey, candidates] of groups) {
+    composedContexts += 1
+    onProgress?.(composedContexts, groups.size)
+    const cells: Record<string, SelectedContextCell> = {}
+    const ids = [...new Set(candidates.flatMap((run) => run.catalogIds ?? []))]
+    // No measured run exists for a pre-start refusal: the explicit catalogue remains visible as
+    // missingIds/TODO counts, without manufacturing ProbeResult or subject records.
+    const viewIds = ids.length ? ids : [...catalogIds]
+    const chosenBaselines = candidates.filter((run) => baselineIds.has(run.runId))
+    const baselines = [
+      // Keep independent methods from the chosen subject version, with its preferred baseline last.
+      ...candidates
+        .filter(
+          (run) =>
+            !baselineIds.has(run.runId) &&
+            !workingIds.has(run.runId) &&
+            run.selection === undefined &&
+            chosenBaselines.some((baseline) => baseline.subject.version === run.subject.version),
+        )
+        .sort((a, b) => Date.parse(a.measuredAt) - Date.parse(b.measuredAt) || a.runId.localeCompare(b.runId)),
+      ...chosenBaselines,
+      ...candidates.filter((run) => workingIds.has(run.runId) && run.selection === undefined),
+    ]
+    const currentMethods = new Map<
+      string,
+      {
+        version: string
+        suite: string | null
+        probes: Map<string, { method: ProbeMethod | null; run: ProjectionRun; result: ProbeResult }>
+      }
+    >()
+    const decided = DECIDED_STATUSES
+    const keptStreak = new Map<string, number>()
+    let keptCount = 0
+    const keptDecidedCell = (run: ProjectionRun, result: ProbeResult): boolean => {
+      const limit = instrumentLimitOf(run, result)
+      if (!isHarnessOutcome(result.harnessOutcome) && limit === undefined) {
+        keptStreak.delete(result.featureId)
+        return false
+      }
+      const prior = cells[result.featureId]
+      const priorStatus = prior?.featureResult?.status ?? prior?.result.status
+      // #39690 (@cto f3daf139): an instrument-limit outcome also holds across a moved suite, but only while both runs
+      // record the same digest for this cell's own probe (ruling 34691, per probe). No digest on either run holds nothing.
+      const sameProbe =
+        prior !== undefined &&
+        prior.run.subject.version === run.subject.version &&
+        (prior.run.probeHash === run.probeHash ||
+          (limit !== undefined && sameProbeDigest(prior.run, run, result.featureId)))
+      if (!prior || !sameProbe || priorStatus === undefined || !decided.has(priorStatus)) {
+        if (prior && !sameProbe) {
+          log?.(
+            `placed ${run.subject.id} ${result.featureId} ${limit === undefined ? `harness ${result.harnessOutcome}` : `unmeasured (${limit})`} because the probe changed`,
+          )
+        }
+        keptStreak.delete(result.featureId)
+        return false
+      }
+      const streak = (keptStreak.get(result.featureId) ?? 0) + 1
+      keptStreak.set(result.featureId, streak)
+      keptCount += 1
+      cells[result.featureId] = {
+        ...prior,
+        refusedAttempt: {
+          runId: run.runId,
+          resultId: result.featureId,
+          measuredAt: run.measuredAt,
+          // No-input-route rows carry no harness outcome: their probe never started (@cto f3daf139 item 2).
+          harnessOutcome: result.harnessOutcome ?? "never-started",
+          ...(limit !== undefined && { instrumentLimit: limit }),
+        },
+      }
+      if (limit !== undefined) {
+        log?.(`held ${run.subject.id} ${result.featureId} ${priorStatus} (${limit}: ${result.reason ?? ""})`)
+        const comparison = helperComparison(prior.run, run, result.featureId)
+        if (comparison !== undefined) {
+          const reason = comparison.kind === "changed" ? "across helper change" : "with unknown helper comparison"
+          log?.(`held ${reason} ${run.subject.id} ${result.featureId} ${comparison.detail}`)
+        }
+      }
+      log?.(
+        `kept ${run.subject.id} ${result.featureId} ${priorStatus} refused ${result.harnessOutcome} from ${run.runId} streak ${streak}${streak >= 3 ? " needs its own issue" : ""}`,
+      )
+      return true
+    }
+    // 34691: the history a harness outcome about to replace this cell carries. Only a same-version refusal under
+    // another suite records one, from the decided cell it replaces or, after an earlier such refusal, that refusal's
+    // own history. A real result, a version change or no prior cell records none, so remember() drops it.
+    const priorDecisionOf = (run: ProjectionRun, result: ProbeResult): PriorDecision | undefined => {
+      if (!isHarnessOutcome(result.harnessOutcome)) return undefined
+      const prior = cells[result.featureId]
+      const version = run.subject.version
+      if (!prior || version.trim() === "" || prior.run.subject.version !== version) return undefined
+      if (prior.priorDecision) return prior.priorDecision
+      const priorStatus = prior.featureResult?.status ?? prior.result.status
+      if (prior.run.probeHash === run.probeHash || !decided.has(priorStatus)) return undefined
+      return {
+        runId: prior.origin.runId,
+        resultId: prior.origin.resultId,
+        status: priorStatus,
+        version,
+        suiteId: prior.run.suiteId,
+        measuredAt: prior.run.measuredAt,
+      }
+    }
+    const remember = (run: ProjectionRun, result: ProbeResult): void => {
+      const classification = classifyResultMethod(result, run.subject, run.assertions)
+      const method = classification.kind === "method" ? classification.method : null
+      const prior = currentMethods.get(result.featureId)
+      // Static source and Bun equality cannot attest to packages loaded outside the bundle.
+      // Keep the existing same-suite path until the resource owner binds those bytes to each run.
+      // Missing historical source/runtime facts already have their own per-cell comparison;
+      // report resources only for otherwise matching candidates, not every historical replacement.
+      const runtime = run.collectorRuntime
+      if (
+        prior?.version === run.subject.version &&
+        prior.suite !== run.probeHash &&
+        method !== null &&
+        runtime &&
+        sourceComparisonOf(run, result.featureId, currentManifest).state === "current"
+      ) {
+        const runIds = [
+          ...new Set(
+            [...prior.probes.values()]
+              .filter(
+                (entry) =>
+                  entry.method !== null &&
+                  sourceComparisonOf(entry.run, result.featureId, currentManifest).state === "current" &&
+                  collectorRuntimeFields.every((key) => entry.run.collectorRuntime?.[key] === runtime[key]),
+              )
+              .map((entry) => entry.run.runId),
+          ),
+        ]
+        if (runIds.length > 0) {
+          log?.(
+            `${run.runId} ${result.featureId}: cannot reuse methods from ${runIds.join(", ")} across suites; external resources not recorded`,
+          )
+        }
+      }
+      // Unmapped/open attempts, subject-version changes and new suites replace historical methods.
+      const probes =
+        prior?.version === run.subject.version &&
+        prior.suite === run.probeHash &&
+        method !== null &&
+        ![...prior.probes.values()].some((entry) => entry.method === null)
+          ? prior.probes
+          : new Map<string, { method: ProbeMethod | null; run: ProjectionRun; result: ProbeResult }>()
+      // #38544 (@cto d394f157): distinct Nix binary store hashes merged into one context stay
+      // distinct entries within the same suite so a grade disagreement surfaces as probe-conflict.
+      const rebuildHash = binaryStoreHash(run.subject.config)
+      probes.set(`${method ?? "unobserved"}@${rebuildHash}`, { method, run, result })
+      currentMethods.set(result.featureId, { version: run.subject.version, suite: run.probeHash, probes })
+      const distinctHashes = new Set([...probes.values()].map((entry) => binaryStoreHash(entry.run.subject.config)))
+      const currentProbes = [...probes.values()].map((probe) => {
+        const hash = binaryStoreHash(probe.run.subject.config)
+        const suffix = distinctHashes.size > 1 && hash ? `@${hash.slice(0, 8)}` : ""
+        return {
+          ...probe,
+          probeId: `${result.featureId}:${probe.method ?? "unobserved"}${suffix}`,
+        }
+      })
+      const featureResult = computeFeatureResults(
+        currentProbes.map((probe) => ({
+          featureId: result.featureId,
+          probeId: probe.probeId,
+          method: probe.method,
+          status: probe.result.status,
+        })),
+        [result.featureId],
+      )[result.featureId]
+      const representative = featureResult?.probeId
+        ? currentProbes.find((probe) => probe.probeId === featureResult.probeId)
+        : { run, result }
+      if (!representative) {
+        throw new Error(`Feature ${result.featureId} selects missing current probe ${featureResult?.probeId}`)
+      }
+      cells[result.featureId] = {
+        origin: { runId: representative.run.runId, resultId: result.featureId },
+        run: representative.run,
+        result: representative.result,
+        ...(featureResult && { featureResult }),
+      }
+    }
+    for (const run of baselines) {
+      if (!run.results) throw new Error(`Run ${run.runId} has no stored current results`)
+      for (const result of run.results) remember(run, result)
+    }
+    const selected = candidates.flatMap((run) => {
+      const selection = run.selection
+      return selection ? [{ runId: run.runId, run, selection, attempt: run.attempt }] : []
+    })
+    selected.sort(compareContextAttempts)
+    const attempts: SelectedContextAttempt[] = []
+    for (const { run, selection, attempt } of selected) {
+      if (!run.results) throw new Error(`Run ${run.runId} has no stored current results`)
+      const results = run.results
+      // A real initialized TODO is useful missing-evidence data when no prior cell exists; it
+      // never replaces a prior cell and never becomes an emitted measurement.
+      for (const result of results) {
+        if (!cells[result.featureId] && result.attempt.scope === "none") remember(run, result)
+      }
+      const emitted = new Map(results.filter((result) => result.attempt.scope !== "none").map((r) => [r.featureId, r]))
+      const noOutputIds: string[] = []
+      for (const id of selection.ids) {
+        const result = emitted.get(id)
+        if (!result || attempt?.startedAt === undefined) noOutputIds.push(id)
+        else if (keptDecidedCell(run, result)) continue
+        else {
+          const history = priorDecisionOf(run, result)
+          remember(run, result)
+          const placed = cells[result.featureId]
+          if (history && placed) cells[result.featureId] = { ...placed, priorDecision: history }
+        }
+      }
+      attempts.push({ runId: run.runId, path: run.path, selection, attempt, noOutputIds })
+    }
+    for (const input of attemptsByContext.get(contextKey) ?? []) {
+      if (attempts.some((attempt) => attempt.runId === input.runId)) continue
+      const selection = readCollectorSelection(input.rawReplies)
+      if (selection) {
+        attempts.push({
+          runId: input.runId,
+          path: input.path,
+          selection,
+          attempt: readCollectorAttempt(input.rawReplies),
+          noOutputIds: [...selection.ids],
+        })
+      }
+    }
+    attempts.sort(compareContextAttempts)
+    const supplementFilled = applySupplements(
+      cells,
+      supplements.filter((input) => input.contextKey === contextKey),
+      decided,
+    )
+    applyReopened(contextKey, cells, candidates[0]?.subject, reopened, reopenedApplied)
+    // #39007 (@cpo/term 2026-11-27): an attempt that ran the row and did not decide it supersedes a verdict graded
+    // under a criterion this build has since tightened. Runs after reopening so a withdrawn grade is not superseded.
+    for (const line of applySuperseded(cells, attempts, candidates, entryHashes)) log?.(line)
+    // After reopening, so a reopened cell refuses a declaration; before derivation, so a declared parent derives nothing.
+    applyDeclared(contextKey, cells, candidates[0]?.subject, declared, declaredApplied, log)
+    // Before derivation, so a held child can still read its parent's refusal (#33034, @cto edab7573).
+    applyHeld(cells, HELD_NEGATIVES, heldWitnesses)
+    // After reopening and holding, before derivation, so a demoted parent derives nothing (#33665, @cto fccc41a9).
+    // Placed runs only: a working run is never an outer reading (@cto 0f1274ed condition 4).
+    const outerAbsentRefusals = applyOuterAbsent(contextKey, cells, acceptedRuns)
+    for (const refusal of outerAbsentRefusals) log?.(refusal)
+    // After reopening, so a reopened parent reads probe-todo and entails nothing (#33019, @cto 6588ac5f).
+    const derivedIds = applyDerived(contextKey, cells, derivedPairs)
+    // Last: App only labels a library cell; it decides no other cell and stays out of the counts (#38772).
+    const appOnlyIds = applyAppOnly(cells, candidates[0]?.subject, appOnlyRows, viewIds)
+    const appOnlySet = new Set(appOnlyIds)
+    for (const [featureId, cell] of Object.entries(cells)) {
+      cell.sourceComparison = sourceComparisonOf(cell.run, featureId, currentManifest)
+      cell.runtimeComparison = runtimeComparisonOf(cell.run, collectorRuntimeTarget)
+    }
+    const contributing = new Set(
+      [...currentMethods.values()].flatMap(({ probes }) => [...probes.values()].map(({ run }) => run.runId)),
+    )
+    const sourceOrder = [...baselines, ...selected.map((entry) => entry.run), ...candidates]
+    const contributingRunIds = [
+      ...[...new Set(sourceOrder.map((run) => run.runId))].filter((id) => contributing.has(id)),
+      ...supplementFilled,
+    ]
+    if (keptCount > 0) log?.(`kept ${keptCount} row(s) for ${contextKey}`)
+    const missingIds = viewIds.filter((id) => !cells[id])
+    const aggregate = aggregateCurrentResults(
+      // Environment groups have retained run metadata but no computed feature result.
+      viewIds.map((featureId) => ({
+        featureId,
+        status: appOnlySet.has(featureId)
+          ? APP_ONLY
+          : (cells[featureId]?.featureResult?.status ?? cells[featureId]?.result.status ?? "probe-todo"),
+        ...(cells[featureId]?.derived && { derived: cells[featureId]?.derived }),
+        ...(cells[featureId]?.declared && { declared: cells[featureId]?.declared }),
+      })),
+      viewIds,
+    )
+    summaries[contextKey] = {
+      contextKey,
+      ...(candidates[0] && {
+        subject: {
+          kind: candidates[0].subject.kind,
+          id: candidates[0].subject.id,
+          os: candidates[0].subject.os,
+          osVersion: candidates[0].subject.osVersion,
+          outerTerminal: candidates[0].subject.outerTerminal,
+          mux: candidates[0].subject.mux,
+          config: maskStoreHashes(candidates[0].subject.config),
+          permissions: candidates[0].subject.permissions,
+        },
+      }),
+      catalogIds: viewIds,
+      cells,
+      missingIds,
+      contributingRunIds,
+      attempts,
+      counts: aggregate.counts,
+      derivedIds,
+      appOnlyIds,
+      byReview: aggregate.byReview,
+      score: { supported: aggregate.supported, all: aggregate.denominator },
+      complete: aggregate.complete,
+      ...(outerAbsentRefusals.length > 0 && { outerAbsentRefusals }),
+    }
+  }
+  // No silent no-match: a row that reopened nothing names a cell no context grades that way any more.
+  const unmatched = reopened.filter((row) => !reopenedApplied.has(row))
+  if (unmatched.length > 0) {
+    throw new Error(
+      `${unmatched.length} reopened row(s) match no context cell graded as withdrawn; delete or re-confirm: ${unmatched
+        .map((row) => `${cellLabel(row)} (${row.graded})`)
+        .join(", ")}`,
+    )
+  }
+  const undeclared = declared.filter((row) => !declaredApplied.has(row))
+  if (undeclared.length > 0) {
+    throw new Error(
+      `${undeclared.length} declared-untestable row(s) match no context cell: ${undeclared
+        .map((row) =>
+          row.replacesInvalid
+            ? `${cellLabel(row)} (no cell from runs ${row.replacesInvalid.runs.join(", ")} any more: a newer run re-tests it)`
+            : cellLabel(row),
+        )
+        .join(", ")}; ${REMOVE_DECLARED_ROW}`,
+    )
+  }
+  return summaries
+}
+
+/**
+ * Read a default context's supplements into its open cells, for their declared ids only (33119, @cto f7b7afb2). The
+ * newest supplement run that emitted an id answers it, and only when that run's subject version is the open cell's.
+ * A decided default cell is never touched. Returns the run ids that filled a cell, in fill order.
+ */
+function applySupplements(
+  cells: Record<string, SelectedContextCell>,
+  supplements: readonly SupplementInput[],
+  decided: ReadonlySet<string>,
+): string[] {
+  const filled: string[] = []
+  const newestFirst = [...supplements].sort(
+    (a, b) => Date.parse(b.run.measuredAt) - Date.parse(a.run.measuredAt) || b.run.runId.localeCompare(a.run.runId),
+  )
+  const ids = [...new Set(newestFirst.flatMap(({ supplement }) => supplement.featureIds))]
+  for (const id of ids) {
+    const prior = cells[id]
+    const priorStatus = prior?.featureResult?.status ?? prior?.result.status
+    const priorDecided = priorStatus !== undefined && decided.has(priorStatus)
+    if (
+      priorDecided &&
+      !newestFirst.some(({ supplement }) => supplement.notesDecided && supplement.featureIds.includes(id))
+    ) {
+      continue
+    }
+    const source = newestFirst.find(
+      ({ run, supplement }) =>
+        supplement.featureIds.includes(id) &&
+        (prior === undefined || run.subject.version === prior.run.subject.version) &&
+        run.results?.some((result) => result.featureId === id && result.attempt.scope !== "none"),
+    )
+    const result = source?.run.results?.find((entry) => entry.featureId === id)
+    if (!source || !result) continue
+    const { run, supplement } = source
+    const ignoresInSilence = supplement.silentIgnore.includes(run.subject.id)
+    // A non-mux no-reply publishes probe-invalid (probe-defs extensions.ts, `no-response`). On an app that may ignore
+    // the setting without a word, that is the very case `notInForce` names, so it reaches the branch below (33324).
+    if (!decided.has(result.status) && !(ignoresInSilence && result.status === "probe-invalid" && !priorDecided)) {
+      continue
+    }
+    const declaredDefault = supplement.declaredDefaults[run.subject.id]
+    const marker = {
+      name: supplement.name,
+      qualifier: supplement.qualifier,
+      runId: run.runId,
+      ...(declaredDefault && { declaredDefault }),
+    }
+    if (priorDecided && !(prior && supplement.notesDecided && priorStatus === "untestable")) {
+      // A decided default cell keeps its status, reason and tests: the supplement's decided status is a note only.
+      if (prior && supplement.notesDecided) {
+        cells[id] = { ...prior, supplement: { ...marker, filled: false, noted: result.status } }
+      }
+      continue
+    }
+    // The one decided status a supplement may replace is Untestable: it is a statement about the config the default
+    // run measured (the default tmux config forwards no title), so a run under a declared config that can decide the
+    // row is the deciding observation, not a note (#32593, @cto 2026-11-12 (a)). It still takes a supplement that
+    // declares notesDecided, and only its own declared ids, so no other decided row moves.
+    if (result.status !== "supported" && ignoresInSilence) {
+      // No reply under a setting the terminal may have ignored proves nothing unless the same launch recorded an
+      // in-force read-back (#33134): the default cell stays open with the missing or contrary read-back reason. A
+      // schema-4 default run records every catalog id, so a prior cell is present; were one absent, there is no cell
+      // to mark and the id stays absent, which every reader already reads as probe-todo (statesFor).
+      const proof =
+        supplement === READ_ALLOWED && result.status === "unsupported"
+          ? verifyReadAllowedInForce(run.subject.id, run.readRaw().rawReplies, supplement.notInForce)
+          : { inForce: false as const, reason: supplement.notInForce }
+      if (!proof.inForce) {
+        if (prior) cells[id] = { ...prior, supplement: { ...marker, filled: false, open: proof.reason } }
+        continue
+      }
+    }
+    // The same one-probe fold remember() uses, so every consumer reads the filled cell as it reads any other.
+    const classification = classifyResultMethod(result, run.subject, run.assertions)
+    const method = classification.kind === "method" ? classification.method : null
+    const featureResult = computeFeatureResults(
+      [{ featureId: id, probeId: `${id}:${method ?? "unobserved"}`, method, status: result.status }],
+      [id],
+    )[id]
+    cells[id] = {
+      origin: { runId: run.runId, resultId: id },
+      run,
+      result,
+      ...(featureResult && { featureResult }),
+      supplement: { ...marker, filled: true },
+    }
+    if (!filled.includes(run.runId)) filled.push(run.runId)
+  }
+  return filled
+}
+
+export function statesFor(
+  projection: SelectedProjection,
+  contextKey: string,
+): Readonly<Record<string, FeatureResultStatus>> {
+  const context = projection.contexts[contextKey]
+  if (!context) throw new Error(`The projection classified no context ${contextKey}`)
+  return Object.fromEntries(
+    context.catalogIds.map((id) => [
+      id,
+      context.cells[id]?.featureResult?.status ?? context.cells[id]?.result.status ?? "probe-todo",
+    ]),
+  )
+}
+
+/**
+ * Read only the exact bytes named by a digest-backed artifact reference, checked as its kind. The
+ * kind table and the check are admission's own (`verifyRetainedArtifact`), so the site accepts
+ * exactly what admission would place and no second PNG or UTF-8 check can drift from it.
+ */
+export function readVerifiedArtifact(
+  contentDir: string,
+  ref: string,
+  sourcePath: string,
+  kind: RetainedArtifactKind = "screenshot",
+): Buffer {
+  const rules = RETAINED_ARTIFACT_KINDS[kind]
+  if (!/^sha256:[a-f0-9]{64}$/.test(ref)) fail(sourcePath, `invalid ${kind}Ref ${ref}`)
+  const digest = ref.slice("sha256:".length)
+  const artifactPath = join(contentDir, "artifacts", `${digest}.${rules.extension}`)
+  let bytes: Buffer
+  try {
+    bytes = readFileSync(artifactPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      // hh#39162: a `yrd env open` environment leaves the whole corpus out unless opened with --full, so a missing
+      // directory is a checkout choice, not a lost artifact; name the cure rather than the first absent file.
+      const artifactsDir = join(contentDir, "artifacts")
+      if (!existsSync(artifactsDir)) {
+        fail(
+          sourcePath,
+          `${artifactsDir} is absent: this checkout leaves the retained artifact corpus out (yrd env open omits it); ` +
+            "reopen with yrd env open --full to read artifacts",
+        )
+      }
+      fail(sourcePath, `missing ${rules.noun.toLowerCase()} artifact ${artifactPath}`)
+    }
+    throw error
+  }
+  try {
+    verifyRetainedArtifact(kind, bytes, ref, artifactPath)
+  } catch (error) {
+    fail(sourcePath, error instanceof Error ? error.message : String(error))
+  }
+  return bytes
+}
+
+/** Validate all referenced screenshots; the accepted artifactDir option has no write side effect. */
+const ARCHIVED_EXCLUSIONS_FILE = "archived-exclusions.json"
+
+/**
+ * The archived admission refusals of legacy runs, carried as data (#30759 AC3, @cto 2026-10-23).
+ *
+ * The historical projection that assessed these runs is gone, so these rows are frozen facts, not a
+ * re-assessment: their order and duplicates are exactly what that reader emitted, and the published
+ * list is these rows followed by whatever the current reading refuses. Regenerating them would need
+ * the reader this migration removed. A missing row, a malformed row or a path escaping the content
+ * root is a loud failure: the list is published (api/v3 `exclusions`, the admin report), where an
+ * empty list would read as "nothing was excluded".
+ */
+export function loadArchivedExclusions(contentDir: string): SelectedExclusion[] {
+  const path = join(contentDir, ARCHIVED_EXCLUSIONS_FILE)
+  if (!existsSync(path)) fail(path, "missing archived exclusions")
+  const parsed = parseJsonStrict(path, readFileSync(path, "utf8"))
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    fail(path, "expected an object with archivedExclusions")
+  }
+  const rows = (parsed as Record<string, unknown>).archivedExclusions
+  // An empty list is a real state (a corpus with no archived refusals); a missing FILE is not, since
+  // that would silently publish "nothing was excluded" for a corpus that has them.
+  if (!Array.isArray(rows)) fail(path, "archivedExclusions must be an array")
+  return rows.map((value, index) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      fail(path, `row ${index} is not an object`)
+    }
+    const { runId, path: runPath, reason } = value as Record<string, unknown>
+    if (!nonempty(runId) || !nonempty(reason)) fail(path, `row ${index} requires runId and reason`)
+    if (!nonempty(runPath) || isAbsolute(runPath) || runPath.split(/[\\/]/).includes("..")) {
+      fail(path, `row ${index} path must be relative to the content root`)
+    }
+    return { runId, path: join(contentDir, runPath), reason }
+  })
+}
+
+/**
+ * Build a verified artifact reader closing ONLY over primitive strings (`contentDir`, `runPath`, `kind`).
+ * Creating this inline inside `loadStoredRuns`'s callback would capture `run` (the full raw `LoadedRun`
+ * with `rawReplies` and `assertions`) and `suites` in the callback's lexical environment, defeating
+ * `compactRun` and pinning gigabytes of raw corpus JSON in `globalThis[RESULTS_CACHE]`.
+ */
+export function createArtifactReader(
+  contentDir: string,
+  runPath: string,
+  kind: "screenshot" | "text-snapshot",
+): (ref: string) => Buffer {
+  return (ref: string) => readVerifiedArtifact(contentDir, ref, runPath, kind)
+}
+
+/** Everything a projection needs from the corpus, read once so several projections can share one parse (#39566). */
+export interface ProjectionInputs {
+  contentDir: string
+  currentProbeHash: string
+  currentManifest?: ProbeSuiteManifest
+  runs: ProjectionRun[]
+  catalog: string[]
+  textSnapshots: Map<string, Uint8Array>
+  reopened: ReturnType<typeof loadReopenedCells>
+  declared: ReturnType<typeof loadDeclaredUntestable>
+  entryHashes: ReturnType<typeof cellEntryHashes>
+  exclusions: ReturnType<typeof loadArchivedExclusions>
+}
+
+/**
+ * Read the corpus and everything a projection derives from it, WITHOUT projecting. A caller that needs the same
+ * evidence under two working-run sets (placement's before/after downgrade comparison, #39566) loads once and calls
+ * projectSelectedResults twice instead of paying two whole-corpus parses for one comparison.
+ */
+export function loadProjectionInputs(
+  contentDir: string,
+  currentProbeHash: string,
+  options: { progress?: AnalysisProgressReporter; currentManifest?: ProbeSuiteManifest } = {},
+): ProjectionInputs {
+  const featuresPath = join(contentDir, "features.json")
+  if (!existsSync(featuresPath)) fail(featuresPath, "missing required catalog")
+  const features = loadFeatures(contentDir)
+  const catalog = Object.keys(features)
+  // #34617: one rule fingerprint per build; each stored run is checked once against this build's identity rule.
+  const ruleRevision = identityRuleRevision()
+  options.progress?.phase("load-stored-runs")
+  const runs = loadStoredRuns(
+    contentDir,
+    catalog,
+    (run, readRaw, suites): ProjectionRun => {
+      const check = currentIdentityRuleCheck(run)
+      // #34719: an unverified run records no identity claim, so there is none to refuse; verified and disputed runs print.
+      if ("refused" in check && run.identity !== "unverified") {
+        console.error(`${run.path}: current identity rule refused (${check.refused}); no trace claim`)
+      }
+      const selection = readCollectorSelection(run.rawReplies)
+      const cohort = run.probeHash === null ? undefined : suites.get(run.probeHash)?.probes[run.subject.kind]
+      const selectionCoversSuite = selectionCoversCohort(selection, cohort)
+      return {
+        ...compactRun(run, readRaw),
+        readArtifact: createArtifactReader(contentDir, run.path, "screenshot"),
+        readTextArtifact: createArtifactReader(contentDir, run.path, "text-snapshot"),
+        ...(selectionCoversSuite !== undefined && { selectionCoversSuite }),
+        traceMemo: {},
+        ...("matched" in check && {
+          identityRuleCheck: { checkedAt: "build" as const, ...check.matched, ruleRevision },
+        }),
+      }
+    },
+    (loaded, total) => options.progress?.tick(loaded, total),
+  )
+  options.progress?.phase("verify-artifacts", runs.length)
+  const verifiedArtifacts = new Set<string>()
+  const textSnapshots = new Map<string, Uint8Array>()
+  for (let index = 0; index < runs.length; index++) {
+    const run = runs[index]
+    if (!run) continue
+    for (const ref of run.screenshotRefs) {
+      if (verifiedArtifacts.has(`screenshot:${ref}`)) continue
+      readVerifiedArtifact(contentDir, ref, run.path, "screenshot")
+      verifiedArtifacts.add(`screenshot:${ref}`)
+      options.progress?.tick(index + 1, runs.length)
+    }
+    for (const ref of run.textSnapshotRefs ?? []) {
+      if (verifiedArtifacts.has(`text-snapshot:${ref}`)) continue
+      textSnapshots.set(ref, readVerifiedArtifact(contentDir, ref, run.path, "text-snapshot"))
+      verifiedArtifacts.add(`text-snapshot:${ref}`)
+      options.progress?.tick(index + 1, runs.length)
+    }
+    options.progress?.tick(index + 1, runs.length)
+  }
+  return {
+    contentDir,
+    currentProbeHash,
+    currentManifest: options.currentManifest,
+    runs,
+    catalog,
+    textSnapshots,
+    reopened: loadReopenedCells(contentDir, features),
+    declared: loadDeclaredUntestable(contentDir),
+    entryHashes: cellEntryHashes(suiteEntryHashes(contentDir), new Map()),
+    exclusions: loadArchivedExclusions(contentDir),
+  }
+}
+
+/** Project inputs already read by loadProjectionInputs; the projection is a pure function of them and the options. */
+export function projectSelectedResults(
+  inputs: ProjectionInputs,
+  options: {
+    collectorRuntimeTarget?: CollectorRuntimeTarget
+    workingRuns?: readonly LoadedRun[]
+    workingAttempts?: readonly SelectedAttemptInput[]
+    progress?: AnalysisProgressReporter
+  } = {},
+): SelectedProjection {
+  options.progress?.phase("project-results")
+  return projectResults(
+    inputs.runs,
+    inputs.catalog,
+    {
+      currentProbeHash: inputs.currentProbeHash,
+      currentManifest: inputs.currentManifest,
+      collectorRuntimeTarget: options.collectorRuntimeTarget,
+      textSnapshots: inputs.textSnapshots,
+      workingRuns: options.workingRuns,
+      workingAttempts: options.workingAttempts,
+      // Diagnostics go to stderr: callers such as the VitePress config loader print JSON on stdout.
+      log: (line) => console.error(line),
+      reopened: inputs.reopened,
+      declared: inputs.declared,
+      entryHashes: inputs.entryHashes,
+      onProgress: (completed, total) => options.progress?.tick(completed, total),
+    },
+    inputs.exclusions,
+  )
+}
+
+export function loadSelectedResults(
+  contentDir: string,
+  currentProbeHash: string,
+  options: {
+    currentManifest?: ProbeSuiteManifest
+    collectorRuntimeTarget?: CollectorRuntimeTarget
+    artifactDir?: string
+    workingRuns?: readonly LoadedRun[]
+    workingAttempts?: readonly SelectedAttemptInput[]
+    progress?: AnalysisProgressReporter
+  } = {},
+): SelectedProjection {
+  return projectSelectedResults(loadProjectionInputs(contentDir, currentProbeHash, options), options)
+}

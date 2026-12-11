@@ -1,0 +1,2357 @@
+/**
+ * @failure A hosted measurement workflow installs changed archive bytes, retains inherited secrets,
+ *   loses the owned editor launch/close ordering, omits TERMINFO_RUN_ID, or retains spent consent automation.
+ * @level l2
+ * @consumer The GitHub-hosted macOS and Windows measurement collectors (27917).
+ * @reach fs-walk vendor/terminfo.dev/.github/workflows/macos-measurement.yml vendor/terminfo.dev/.github/workflows/windows-measurement.yml
+ * @testonly none
+ */
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { basename, dirname, join } from "node:path"
+import { runInNewContext } from "node:vm"
+import { createHash } from "node:crypto"
+import { spawnSync, type SpawnSyncReturns } from "node:child_process"
+import { parse, stringify } from "yaml"
+import { shellQuote } from "../packages/terminfo.dev/src/daemon-client.ts"
+import { prepareCliLaunch } from "../packages/admin/src/app.ts"
+import { censusDarwinWindows } from "../packages/terminfo.dev/src/darwin-capture.ts"
+import { expect, test } from "vitest"
+
+// The workflow snippets this file executes call Bun.* APIs, so every child and shim must be Bun. Under
+// `bun --bun vitest` (validate.yml) the worker IS Bun; under a Node worker (`bun x vitest`) resolve the bun
+// binary once, by absolute path for the shebang, and fail loudly here if there is none (33144).
+const BUN = process.versions.bun
+  ? process.execPath
+  : spawnSync("bun", ["-e", "process.stdout.write(process.execPath)"], { encoding: "utf8" }).stdout ||
+    (() => {
+      throw new Error("measurement-workflows.test.ts needs the bun binary on PATH to run workflow snippets")
+    })()
+
+const root = join(import.meta.dirname, "..")
+
+test("the Windows workflow admits ConEmu only as an isolated qualification", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/windows-measurement.yml"), "utf8"))
+  const steps = workflow.jobs["measure-windows"].steps as { id?: string; if?: string; run?: string }[]
+  const guard = steps[0]?.run?.split('APPARATUS="')[0]
+  expect(guard).toContain("CONTEXT_MATRIX")
+  for (const [ids, status] of [
+    [["conemu"], 0],
+    [["conemu", "mintty"], 1],
+  ] as const) {
+    const context = JSON.stringify({ include: ids.map((id) => ({ id })) })
+    const result = spawnSync("bash", ["-c", guard!], {
+      env: { ...process.env, CONTEXT_MATRIX: context },
+      encoding: "utf8",
+    })
+    expect(result.status, result.stderr).toBe(status)
+  }
+  const collect = steps.find((step) => step.id === "collect")?.if
+  const qualify = steps.find((step) => step.run?.includes("windows-app-qualification.ts"))?.if
+  const context = { matrix: { id: "conemu" } }
+  expect(runInNewContext(collect!, context)).toBe(false)
+  expect(runInNewContext(qualify!, context)).toBe(true)
+})
+
+test("Windows qualifications upload only encrypted evidence, even when the qualification fails", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/windows-measurement.yml"), "utf8"))
+  const steps = workflow.jobs["measure-windows"].steps as {
+    id?: string
+    if?: string
+    uses?: string
+    with?: Record<string, string>
+  }[]
+  const uploads = steps.filter((step) => step.uses?.startsWith("actions/upload-artifact@"))
+  const seal = steps.find((step) => step.id === "seal-qualification")
+  const qualificationPath = "${{ runner.temp }}/qualification-sealed/evidence.zip.age"
+  const measurementPath = "${{ runner.temp }}/measurement-artifacts"
+  const context = (id: string, outcome: string) => ({
+    matrix: { id },
+    steps: { "seal-qualification": { outcome } },
+    always: () => true,
+  })
+  const evaluate = (condition: string | undefined, values: ReturnType<typeof context>) =>
+    condition === undefined ||
+    runInNewContext(condition.replaceAll("steps.seal-qualification", 'steps["seal-qualification"]'), values)
+
+  for (const app of ["vscode", "tabby", "conemu"]) {
+    const matchingUploads = (outcome: string) => uploads.filter((step) => evaluate(step.if, context(app, outcome)))
+    expect(matchingUploads("success").map((step) => step.with?.path)).toEqual([qualificationPath])
+    expect(matchingUploads("failure")).toEqual([])
+    expect(matchingUploads("skipped")).toEqual([])
+    expect(seal?.if, "encryption runs even if the qualification step failed").toContain("always()")
+    expect(evaluate(seal?.if, context(app, "skipped"))).toBe(true)
+  }
+
+  for (const app of ["windows-terminal", "alacritty", "wezterm", "conhost", "mintty"]) {
+    const values = context(app, "skipped")
+    const matchingUploads = uploads.filter((step) => evaluate(step.if, values))
+    expect(matchingUploads.map((step) => step.with?.path)).toEqual([measurementPath])
+    expect(evaluate(seal?.if, values)).toBe(false)
+  }
+  for (const upload of uploads) {
+    expect(upload.with?.["if-no-files-found"]).toBe("error")
+    expect(upload.with?.["retention-days"]).toBeUndefined()
+  }
+})
+
+// #39478 (@cto da0afd2c): the custody key is hab1's existing ssh-ed25519 key, which age encrypts to natively, so the
+// seal step accepts exactly one native age1 recipient or one ssh-ed25519 line and refuses everything else.
+test("the Windows qualification recipient is one age1 recipient or one ssh-ed25519 line, nothing else", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/windows-measurement.yml"), "utf8"))
+  const steps = workflow.jobs["measure-windows"].steps as { id?: string; run?: string }[]
+  const run = steps.find((step) => step.id === "seal-qualification")?.run ?? ""
+  const pattern = /-cnotmatch '([^']+)'/u.exec(run)?.[1]
+  expect(pattern, "the seal step checks the recipient with one -cnotmatch pattern").toBeDefined()
+  // .NET's \A and \z are JavaScript's ^ and $ without the m flag: neither matches before a trailing newline.
+  const accepts = new RegExp(pattern!.replace(/^\\A/u, "^").replace(/\\z$/u, "$"), "u")
+  const key = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"Ab1+/".repeat(8)}xyz`
+  for (const recipient of [`age1${"q".repeat(58)}`, key, `${key} hab1-hh`]) {
+    expect(accepts.test(recipient), recipient).toBe(true)
+  }
+  for (const recipient of [
+    "",
+    `ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ${"A".repeat(40)} hab1-hh`,
+    `${key}\n${key}`,
+    `${key}\n`,
+    `age1${"q".repeat(58)}\nage1${"q".repeat(58)}`,
+    `AGE-SECRET-KEY-1${"Q".repeat(58)}`,
+  ]) {
+    expect(accepts.test(recipient), JSON.stringify(recipient)).toBe(false)
+  }
+  expect(run).toContain("$null -eq $recipient")
+  expect(run).toMatch(/throw '[^']*age1[^']*ssh-ed25519[^']*'/u)
+})
+
+// #33321: macOS Bash 3.2 failed on unmatched apostrophes in command-substitution JS comments.
+// Paired quotes in ITERM_STARTUP already worked; this checks comment-local imbalance, not all quotes.
+// Local Bash 5 accepts the broken comments, so syntax-only checks here missed the hosted failure.
+test("hosted Mac scripts parse and keep command-substitution comments compatible with Bash 3.2", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const steps = workflow.jobs["measure-macos"].steps as { name: string; run?: string }[]
+  let checkedBodies = 0
+  for (const step of steps) {
+    if (!step.run) continue
+    const result = spawnSync("/bin/bash", ["-n"], { input: step.run, encoding: "utf8" })
+    expect(result.status, `${step.name}: ${result.stderr}`).toBe(0)
+    for (const body of step.run.matchAll(/\$\(cat <<'([^']+)'\n([\s\S]*?)\n\1\n\s*\)/gu)) {
+      checkedBodies++
+      const comments = body[2]!.split("\n").filter((line) => /^\s*\/\//u.test(line))
+      const unmatchedComments = comments.filter((line) => (line.match(/'/gu)?.length ?? 0) % 2 !== 0)
+      expect(unmatchedComments, `${step.name}: Bash 3.2 unmatched comment quotes`).toEqual([])
+    }
+  }
+  expect(checkedBodies).toBeGreaterThan(0)
+})
+
+// 34567: timeout-minutes went from 35 to 70, but the collect step kept its own JOB_LIMIT_S=35*60 and flushed
+// cursor and VS Code at ~31.6 min (run 44112785444). The poll budget is the job wall, counted from the first step.
+test("the hosted collector's poll budget is the job wall, measured from job start", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const job = workflow.jobs["measure-macos"] as { "timeout-minutes": number; steps: { name?: string; run?: string }[] }
+  const collect = job.steps.find(
+    (step) => step.name === "Launch, emit the receipt, and collect as the last mutating step",
+  )
+  const limit = /^\s*JOB_LIMIT_S=\$\(\((\d+) \* 60\)\)$/mu.exec(collect?.run ?? "")
+  expect(limit, "the collect step declares JOB_LIMIT_S as minutes * 60").not.toBeNull()
+  expect(Number(limit![1])).toBe(job["timeout-minutes"])
+  // The poll ends on the clock: each sleep-1 iteration took ~1.13 s on that run, so an iteration count would
+  // run ~5.6 min past a 70-minute wall and lose the flush (@dev/18, 34567).
+  expect(collect!.run).toMatch(/^\s*deadline=\$\(\( JOB_START_EPOCH \+ JOB_LIMIT_S - FLUSH_MARGIN_S \)\)$/mu)
+  expect(collect!.run).toMatch(/^\s*\[ "\$\(date \+%s\)" -lt "\$deadline" \] \|\| break$/mu)
+  expect(collect!.run).not.toMatch(/attempt<=poll_s/u)
+  expect(job.steps[0]!.run, "the first step records the job start the budget is measured from").toContain(
+    'printf \'JOB_START_EPOCH=%s\\n\' "$(date +%s)" >> "$GITHUB_ENV"',
+  )
+})
+
+// 34613: the first step recorded JOB_START_EPOCH after its three fetches and the receipt process, so bootstrap
+// time was never counted and came out of the 180 s flush reserve (a 180 s bootstrap left none). Run the real step
+// on a fake clock where each fetch and the receipt process take 60 s: the recorded start is the clock before them.
+test("a slow bootstrap spends the poll budget: the job clock starts before the first fetch", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const bootstrap = (workflow.jobs["measure-macos"].steps as { run?: string }[])[0]!.run
+  if (!bootstrap) throw new Error("The bootstrap step has no run script")
+  const directory = mkdtempSync(join(tmpdir(), "hosted-job-clock-"))
+  const clock = join(directory, "clock")
+  const githubEnv = join(directory, "github-env")
+  const START = 1_000_000
+  const STEP_S = 60
+  writeFileSync(clock, String(START))
+  writeFileSync(githubEnv, "")
+  const advance = `now=$(cat "$CLOCK"); printf '%s' "$((now + ${STEP_S}))" > "$CLOCK"`
+  writeFileSync(
+    join(directory, "date"),
+    '#!/bin/bash\nif [ "$1" = "+%s" ]; then cat "$CLOCK"; echo; else exec /bin/date "$@"; fi\n',
+    { mode: 0o755 },
+  )
+  writeFileSync(
+    join(directory, "curl"),
+    `#!/bin/bash\nwhile [ $# -gt 0 ]; do if [ "$1" = "--output" ]; then : > "$2"; fi; shift; done\n${advance}\n`,
+    { mode: 0o755 },
+  )
+  writeFileSync(join(directory, "node"), `#!/bin/bash\nprintf '{}' > "\${@: -1}"\n${advance}\n`, { mode: 0o755 })
+  try {
+    const result = spawnSync("/bin/bash", ["-c", bootstrap], {
+      cwd: directory,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${directory}:${process.env.PATH}`,
+        CLOCK: clock,
+        GITHUB_ENV: githubEnv,
+        RUNNER_TEMP: directory,
+        MEASURED_SHA: "a".repeat(40),
+        REQUESTED_SHA: "",
+        GH_TOKEN: "fixture-token",
+        GITHUB_API_URL: "http://127.0.0.1:9",
+        GITHUB_REPOSITORY: "fixture/repo",
+      },
+    })
+    expect(result.status, result.stderr).toBe(0)
+    expect(Number(readFileSync(clock, "utf8")) - START, "three fetches and the receipt process ran").toBe(4 * STEP_S)
+    const recorded = /^JOB_START_EPOCH=(\d+)$/mu.exec(readFileSync(githubEnv, "utf8"))
+    expect(recorded, "the bootstrap recorded the job start").not.toBeNull()
+    expect(Number(recorded![1]), "the 4 min bootstrap is inside the budget, not after its start").toBe(START)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("hosted collector build runs at background priority", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const build = workflow.jobs["measure-macos"].steps.find(
+    (step: { name?: string }) => step.name === "Build and retain the current collector",
+  ).run as string
+  const directory = mkdtempSync(join(tmpdir(), "hosted-build-priority-"))
+  const out = join(directory, "measurement-artifacts")
+  mkdirSync(out)
+  mkdirSync(join(directory, "packages/terminfo.dev/dist"), { recursive: true })
+  writeFileSync(join(directory, "bun.lock"), "fixture lock")
+  writeFileSync(join(directory, "packages/terminfo.dev/dist/terminfo.bundle.receipt.json"), "{}")
+  writeFileSync(join(directory, "packages/terminfo.dev/dist/terminfo.bundle.mjs"), "fixture bundle")
+  writeFileSync(join(directory, "bun"), '#!/bin/bash\nps -o ni= -p "$$" >> "$RUNNER_TEMP/priorities"\n', {
+    mode: 0o755,
+  })
+  writeFileSync(
+    join(directory, "nice"),
+    '#!/bin/bash\nprintf "%s\\0%s\\0" "$1" "$2" >> "$RUNNER_TEMP/nice-requests"\nexec /usr/bin/nice "$@"\n',
+    { mode: 0o755 },
+  )
+  try {
+    const result = spawnSync("/bin/bash", ["-c", build], {
+      cwd: directory,
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, RUNNER_TEMP: directory },
+    })
+    expect(result.status, result.stderr).toBe(0)
+    const priorities = readFileSync(join(directory, "priorities"), "utf8").trim().split(/\s+/).map(Number)
+    expect(priorities).toHaveLength(3)
+    expect(priorities.every((priority) => priority >= 10)).toBe(true)
+    expect(readFileSync(join(directory, "nice-requests"), "utf8").split("\0").slice(0, -1)).toEqual([
+      "-n",
+      "10",
+      "-n",
+      "10",
+      "-n",
+      "10",
+    ])
+    expect(readFileSync(join(out, "collector-build.json"), "utf8")).toBe("{}")
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("an exact sha input pins the checkout and refuses a difference", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const dispatch = workflow.on.workflow_dispatch
+  expect(dispatch.inputs.sha).toMatchObject({ type: "string", required: false })
+  const steps = workflow.jobs["measure-macos"].steps as {
+    uses?: string
+    name?: string
+    with?: Record<string, string>
+    env?: Record<string, string>
+    run?: string
+  }[]
+  const checkout = steps.find((step) => step.uses === "actions/checkout@v4")
+  expect(checkout?.with?.ref).toBe("${{ inputs.sha || github.sha }}")
+  // The shape is checked inside the bootstrap step, ahead of its first fetch: a step of its own here
+  // would push the checkout off step 1, which the identity probe pins (macos-identity-probe.test.ts).
+  const bootstrap = steps.find((step) => step.name === "Bootstrap the pinned producer and sample at job start")
+  expect(bootstrap?.env?.REQUESTED_SHA).toBe("${{ inputs.sha }}")
+  const bootstrapRun = bootstrap?.run
+  if (!bootstrapRun) throw new Error("The bootstrap step is absent")
+  const block = bootstrapRun.match(/# BEGIN SHA-INPUT-VALIDATION\n([\s\S]*?)\n\s*# END SHA-INPUT-VALIDATION/u)?.[1]
+  if (!block) throw new Error("The sha format block is absent from the bootstrap step")
+  const fetchIndex = bootstrapRun.indexOf("curl ")
+  expect(fetchIndex).toBeGreaterThan(0)
+  expect(bootstrapRun.indexOf("# BEGIN SHA-INPUT-VALIDATION")).toBeLessThan(fetchIndex)
+  const guard = steps.find((step) => step.name === "Refuse a checkout that differs from the requested sha")
+  expect(guard?.env?.REQUESTED_SHA).toBe("${{ inputs.sha }}")
+  const guardRun = guard?.run
+  if (!guardRun) throw new Error("The sha refusal step is absent")
+  const checkedOut = "f".repeat(40)
+  const directory = mkdtempSync(join(tmpdir(), "hosted-sha-guard-"))
+  writeFileSync(join(directory, "git"), `#!/bin/bash\nprintf '%s\\n' ${checkedOut}\n`, { mode: 0o755 })
+  const attempt = (script: string, requested: string) =>
+    spawnSync("/bin/bash", ["-c", script], {
+      cwd: directory,
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, REQUESTED_SHA: requested },
+    })
+  try {
+    // The format block owns the shape: only 40 lowercase hex characters may reach a fetch.
+    expect(attempt(block, "").status).toBe(0)
+    const full = attempt(block, checkedOut)
+    expect(full.status, full.stderr).toBe(0)
+    const short = attempt(block, "f".repeat(39))
+    expect(short.status).toBe(1)
+    expect(short.stdout).toContain("exactly 40")
+    const long = attempt(block, "f".repeat(41))
+    expect(long.status).toBe(1)
+    expect(long.stdout).toContain("exactly 40")
+    const upper = attempt(block, "F".repeat(40))
+    expect(upper.status).toBe(1)
+    expect(upper.stdout).toContain("lowercase hex")
+    const branch = attempt(block, "main")
+    expect(branch.status).toBe(1)
+    expect(branch.stdout).toContain("lowercase hex")
+    // The comparison step only compares: the shape was settled above it.
+    const pinned = attempt(guardRun, checkedOut)
+    expect(pinned.status, pinned.stderr).toBe(0)
+    const unpinned = attempt(guardRun, "")
+    expect(unpinned.status, unpinned.stderr).toBe(0)
+    const other = "a".repeat(40)
+    const mismatch = attempt(guardRun, other)
+    expect(mismatch.status).toBe(1)
+    expect(mismatch.stdout).toContain(other)
+    expect(mismatch.stdout).toContain(checkedOut)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("spent iTerm consent action is absent from the workflow", () => {
+  const workflow = readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")
+  expect(workflow).not.toContain("18f8ea627153436fbb6a03572beb00ca")
+  expect(workflow).not.toContain("ITERM_CONSENT_PID")
+  expect(workflow).not.toContain("iterm_consent_check")
+})
+
+test.each(["1", "0"])("iTerm API preference readback %s controls launch after the existing checks", (readback) => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const collect = workflow.jobs["measure-macos"].steps.find((step: { id?: string }) => step.id === "collect").run
+  const script = collect.match(/<<'ITERM_STARTUP'\n([\s\S]*?)\n\s*ITERM_STARTUP/u)?.[1]
+  if (!script) throw new Error("Existing iTerm startup block is absent")
+  const calls: { file: string; args: string[] }[] = []
+  const execute = () =>
+    runInNewContext(script, {
+      Buffer,
+      process: {
+        argv: ["node", "-", "/Applications/iTerm.app", "--command=fixture", "0123456789abcdef0123456789abcdef"],
+        stdout: { write() {} },
+      },
+      require: () => ({
+        spawnSync: (file: string, args: string[]) => {
+          calls.push({ file, args })
+          const stdout = file.endsWith("PlistBuddy")
+            ? args.includes("Print :CFBundleIdentifier")
+              ? "com.googlecode.iterm2"
+              : "3.6.11"
+            : file.endsWith("defaults") && args[0] === "read"
+              ? readback
+              : ""
+          return { status: file.endsWith("pgrep") ? 1 : 0, stdout, stderr: "", signal: null }
+        },
+      }),
+    })
+  if (readback === "1") execute()
+  else expect(execute).toThrow(/API server/u)
+  const api = calls.filter(({ args }) => args.includes("EnableAPIServer"))
+  expect(api.map(({ args }) => args)).toEqual([
+    ["write", "com.googlecode.iterm2", "EnableAPIServer", "-bool", "true"],
+    ["read", "com.googlecode.iterm2", "EnableAPIServer"],
+  ])
+  const first = api[0]
+  if (!first) throw new Error("API preference write absent")
+  expect(calls.findIndex(({ file }) => file.endsWith("pgrep"))).toBeLessThan(calls.indexOf(first))
+  expect(calls.some(({ file }) => file.endsWith("/open"))).toBe(readback === "1")
+  if (readback === "1") {
+    // #38933 (@cto c743635d): the one open carries both marker variables, right after a second pgrep.
+    expect(calls.at(-2)?.file).toBe("/usr/bin/pgrep")
+    expect(calls.at(-1)).toEqual({
+      file: "/usr/bin/open",
+      args: [
+        "-a",
+        "/Applications/iTerm.app",
+        "--env",
+        "TERMINFO_TERM_FEATURES_LAUNCH=0123456789abcdef0123456789abcdef",
+        "--env",
+        "TERMINFO_RUN_ID=0123456789abcdef0123456789abcdef",
+        "--args",
+        "--command=fixture",
+      ],
+    })
+  }
+})
+
+// The actual shell must launch and record one array. Parser fixtures cannot catch a
+// workflow that records a parallel recipe or never writes the uploaded handoff.
+const MARKER = "0123456789abcdef0123456789abcdef"
+test.each([
+  ["macos", "ghostty"],
+  ["macos", "wezterm"],
+  ["macos", "alacritty"],
+  ["windows", "windows-terminal"],
+  ["windows", "alacritty"],
+  ["windows", "wezterm"],
+])("%s %s launches the exact array retained by the argv apparatus", (os, app) => {
+  const workflow = parse(readFileSync(join(root, `.github/workflows/${os}-measurement.yml`), "utf8"))
+  const collect = workflow.jobs[`measure-${os}`].steps.find((step: { id?: string }) => step.id === "collect").run
+  const arm = [...collect.matchAll(new RegExp(`\\n\\s+${app}\\)\\n([\\s\\S]*?)\\n\\s+;;`, "g"))].at(-1)
+  expect(arm, "the production direct-launch case exists").toBeDefined()
+  const directory = mkdtempSync(join(tmpdir(), "launch-array-"))
+  const out = join(directory, "artifacts")
+  const bundle = join(directory, "Fixture.app")
+  const launched = join(directory, "invoked.json")
+  mkdirSync(out)
+  mkdirSync(join(bundle, "Contents/MacOS"), { recursive: true })
+  mkdirSync(join(directory, "home"))
+  try {
+    for (const binary of [
+      join(bundle, "Contents/MacOS", app),
+      join(directory, "windows-terminal/WindowsTerminal.exe"),
+      join(directory, "alacritty/alacritty.exe"),
+      join(directory, "wezterm/wezterm-gui.exe"),
+    ]) {
+      mkdirSync(dirname(binary), { recursive: true })
+      writeFileSync(
+        binary,
+        `#!/usr/bin/env node\nif (process.argv[2] === '--version') console.log('fixture 1.0'); else { require('node:fs').writeFileSync(process.env.INVOKED, JSON.stringify(process.argv.slice(1))); require('node:fs').writeFileSync(process.env.INVOKED + '.env', JSON.stringify({ marker: process.env.TERMINFO_TERM_FEATURES_LAUNCH ?? null, runId: process.env.TERMINFO_RUN_ID ?? null, termFeatures: process.env.TERM_FEATURES ?? null })) }\n`,
+        { mode: 0o755 },
+      )
+    }
+    // 32555: the macOS direct-binary arms call the workflow's marker helper; it runs here as written, with only the
+    // receipt run-id read and the already-running check stubbed, so the launched binary must inherit the marker.
+    const helper = os === "macos" ? /^term_features_launch_env\(\) \{\n[\s\S]*?\n\}\n/mu.exec(collect)?.[0] : ""
+    if (os === "macos") expect(helper, "the launch step defines the marker helper").toBeDefined()
+    const stubs =
+      os === "macos"
+        ? `node() { if [ "$3" = run-id ]; then echo ${MARKER}; else command node "$@"; fi; }\npgrep() { return 1; }\n${helper}`
+        : ""
+    const result = spawnSync("/bin/bash", ["-e", "-c", `cygpath() { printf '%s' "$2"; };\n${stubs}${arm![1]}\nwait`], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: join(directory, "home"),
+        RUNNER_TEMP: directory,
+        APP_BUNDLE: bundle,
+        APPARATUS: root,
+        OUT: out,
+        INVOKED: launched,
+        TERM_FEATURES: "inherited-from-runner",
+        WIN_OUT: "C:\\run with spaces",
+        WIN_COMMAND: "C:\\run with spaces\\serve.ps1",
+        COMMAND_PATH: join(directory, "serve with spaces.command"),
+      },
+    })
+    expect(result.status, result.stderr).toBe(0)
+    const actual = JSON.parse(readFileSync(launched, "utf8"))
+    expect(actual).toEqual(expect.arrayContaining([expect.any(String)]))
+    expect(JSON.parse(readFileSync(join(out, "app-argv.json"), "utf8"))).toEqual(actual)
+    if (os === "macos" && app !== "alacritty") {
+      expect(
+        JSON.parse(readFileSync(`${launched}.env`, "utf8")),
+        "the app inherits this run's marker, TERM_FEATURES removed",
+      ).toEqual({
+        marker: MARKER,
+        runId: MARKER,
+        termFeatures: null,
+      })
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// Startup evidence must precede readiness, survive early errors and append collector stderr.
+// Existing argv/YAML tests never execute the generated shell, so they missed the empty archive.
+// Compose the shipping editor caller and generated command: separate mocks missed the launch/receipt
+// identity split and dotenv pollution. The PTY substitutes for GUI launch, never for the child reader.
+test.each([
+  "waiting",
+  "bad-receipt",
+  "collector",
+  "selected",
+  "editor-present",
+  "editor-absent",
+  "editor-empty",
+  "editor-missing",
+  "editor-unequal",
+  "editor-bad-receipt",
+] as const)("hosted command preserves startup evidence and PTY stdout through %s", async (scenario) => {
+  const editor = scenario.startsWith("editor-")
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const collect = workflow.jobs["measure-macos"].steps.find((step: { id?: string }) => step.id === "collect")
+    .run as string
+  // The runner parses the whole step before reaching any extracted caller (30392).
+  const syntax = spawnSync("/bin/bash", ["-n"], { input: collect, encoding: "utf8" })
+  expect(syntax.status, syntax.stderr).toBe(0)
+  const producer = collect.match(/(?:PROBE_IDS_ARGS=""\n[\s\S]*?)?cat > "\$COMMAND_PATH" <<SCRIPT\n[\s\S]*?\nSCRIPT\n/)
+  expect(producer, "production command producer exists").not.toBeNull()
+  const directory = mkdtempSync(join(tmpdir(), "hosted-entry-"))
+  const out = join(directory, "measurement-artifacts")
+  const command = join(directory, "collect.command")
+  const collector = join(directory, "collector.ts")
+  const launchId = "c".repeat(32)
+  const run = { id: launchId, directory, scriptPath: join(directory, `serve-${launchId}.sh`) }
+  mkdirSync(out)
+  try {
+    const invocation = join(out, "invocation")
+    const priority = join(out, "priority")
+    writeFileSync(
+      collector,
+      scenario === "selected"
+        ? `import { mock } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { getPriority } from "node:os";
+writeFileSync(${JSON.stringify(priority)}, String(getPriority()));
+mock.module(${JSON.stringify(join(root, "packages/terminfo.dev/src/serve.ts"))}, () => ({
+  getCliSuiteProbeHash: () => "fixture-suite",
+  getTrustedSuiteReceipt: () => { throw new Error("unexpected receipt read"); },
+  collectProbeRun: async (options) => {
+    writeFileSync(${JSON.stringify(join(out, "selection.json"))}, JSON.stringify({ ids: options.ids }));
+    writeFileSync(${JSON.stringify(invocation)}, [...process.argv.slice(2), process.env.TERMINFO_PROBE_IDS ?? "unset", process.env.TERMINFO_CAPTURE_RUN_ID, process.env.TERMINFO_RUN_ID].join("\\0") + "\\0");
+    process.stdout.write("probe-stdout\\n");
+    process.stderr.write("collector-first\\ncollector-second\\n");
+    process.exit(7);
+  },
+}));
+mock.module(${JSON.stringify(join(root, "packages/terminfo.dev/src/probe-output.ts"))}, () => ({ probeOutputStream: () => process.stdout }));
+await import(${JSON.stringify(join(root, "packages/terminfo.dev/src/index.tsx"))});
+`
+        : `import { writeFileSync } from "node:fs";
+import { getPriority } from "node:os";
+import { execFileSync } from "node:child_process";
+import { readTerminalChildEnvironment } from ${JSON.stringify(join(root, "packages/terminfo.dev/src/terminal-child-environment.ts"))};
+writeFileSync(${JSON.stringify(priority)}, String(getPriority()));
+writeFileSync(${JSON.stringify(invocation)}, [...process.argv.slice(2), process.env.TERMINFO_PROBE_IDS ?? "unset", process.env.TERMINFO_CAPTURE_RUN_ID, process.env.TERMINFO_RUN_ID].join("\\0") + "\\0");
+${
+  editor
+    ? `const tty = execFileSync("tty", { encoding: "utf8", stdio: ["inherit", "pipe", "pipe"] }).trim();
+writeFileSync(${JSON.stringify(join(out, "child.json"))}, JSON.stringify({ reading: readTerminalChildEnvironment(process.env, ${JSON.stringify(launchId)}, process.pid, tty).termFeatures, marker: process.env.TERMINFO_TERM_FEATURES_LAUNCH, control: process.env.TERMINFO_RUN_ID, capture: process.env.TERMINFO_CAPTURE_RUN_ID }));`
+    : ""
+}
+process.stdout.write("probe-stdout\\n");
+process.stderr.write("collector-first\\ncollector-second\\n");
+process.exit(7);
+`,
+    )
+    const generated = spawnSync("/bin/bash", ["-c", producer![0]], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        OUT: out,
+        COMMAND_PATH: command,
+        BUN_DIR: "/bin",
+        NODE_DIR: "/usr/bin",
+        COLLECTOR_BUN: BUN,
+        COLLECTOR: collector,
+        TARGET_VERSION_EXPORT: "",
+        PROBE_IDS: scenario === "selected" ? '["device.primary-da"]' : "null",
+        CAPTURE_RUN_ID: "b".repeat(32),
+      },
+    })
+    expect(generated.status, generated.stderr).toBe(0)
+    if (scenario !== "waiting") {
+      writeFileSync(join(out, "collector-ready"), "")
+      writeFileSync(
+        join(out, "host-measured.json"),
+        JSON.stringify(
+          scenario === "bad-receipt" || scenario === "editor-bad-receipt" ? {} : { runId: "a".repeat(32) },
+        ),
+      )
+    }
+    const commandEnv = { ...process.env }
+    commandEnv.HOSTED_NICE_REQUEST = join(out, "nice-request")
+    delete commandEnv.TERMINFO_PROBE_IDS
+    let result!: SpawnSyncReturns<string>
+    if (editor) {
+      const source = collect.split("<<'HOSTED_EDITOR_START'\n")[1]?.split("\nHOSTED_EDITOR_START")[0]
+      expect(source, "production editor caller exists").toBeDefined()
+      writeFileSync(join(directory, ".env"), "TERM_FEATURES=hostile-dotenv-only\n")
+      const previous = process.env.TERM_FEATURES
+      process.env.TERM_FEATURES = "hostile-parent-only"
+      try {
+        await runInNewContext(`(async () => {${source}\n})()`, {
+          process: {
+            cwd: () => root,
+            env: { APP_ID: "com.microsoft.VSCode", RUNNER_TEMP: directory, EDITOR_COMMAND_PATH: command },
+          },
+          console: { log: () => {} },
+          Bun: { sleep: async () => {} },
+          require: (id: string) => {
+            if (id === "node:fs") {
+              return {
+                existsSync: (path: string) => path === join(directory, "owner-tty.txt"),
+                readFileSync,
+                writeFileSync,
+              }
+            }
+            if (id.endsWith("/daemon-client.ts")) return { createProbeRun: () => run, shellQuote }
+            if (id.endsWith("/app.ts")) {
+              return {
+                prepareCliLaunch,
+                launchPreparedCli: (prepared: ReturnType<typeof prepareCliLaunch>) => {
+                  expect(prepared.env.TERM_FEATURES).toBeUndefined()
+                  expect(prepared.env.TERMINFO_RUN_ID).toBe(launchId)
+                  expect(prepared.env.TERMINFO_TERM_FEATURES_LAUNCH).toBe(launchId)
+                  if (scenario === "editor-missing") {
+                    delete prepared.env.TERMINFO_TERM_FEATURES_LAUNCH
+                    delete prepared.env.TERMINFO_RUN_ID
+                  }
+                  if (scenario === "editor-unequal") prepared.env.TERMINFO_TERM_FEATURES_LAUNCH = "d".repeat(32)
+                  const terminalCommand =
+                    (scenario === "editor-present"
+                      ? "export TERM_FEATURES=terminal-own-export; "
+                      : scenario === "editor-empty"
+                        ? "export TERM_FEATURES=''; "
+                        : "") +
+                    "/bin/bash -p " +
+                    shellQuote(run.scriptPath)
+                  const args =
+                    process.platform === "darwin"
+                      ? ["-q", "/dev/null", "/bin/bash", "-p", "-c", terminalCommand]
+                      : ["-q", "-e", "-c", "/bin/bash -p -c " + shellQuote(terminalCommand), "/dev/null"]
+                  result = spawnSync("/usr/bin/script", args, {
+                    cwd: directory,
+                    env: {
+                      ...prepared.env,
+                      HOSTED_NICE_REQUEST: commandEnv.HOSTED_NICE_REQUEST,
+                      TERMINFO_PROBE_IDS: undefined,
+                    },
+                    encoding: "utf8",
+                  })
+                  return { identityPath: prepared.identityPath }
+                },
+                ownedCliProcessWindow: () => ({ provider: "cli-process", ownerPid: 123, tty: "/dev/fixture" }),
+              }
+            }
+            throw Error(`Unexpected editor dependency: ${id}`)
+          },
+        })
+      } finally {
+        if (previous === undefined) delete process.env.TERM_FEATURES
+        else process.env.TERM_FEATURES = previous
+      }
+      expect(readFileSync(join(directory, "measurement-artifacts/editor-launch.json"), "utf8")).not.toContain(
+        "hostile-parent-only",
+      )
+    } else {
+      result = spawnSync(
+        "/bin/bash",
+        [
+          "-c",
+          'nice() { printf "%s\\0%s\\0" "$1" "$2" > "$HOSTED_NICE_REQUEST"; command nice "$@"; }; export -f nice; sleep() { printf "early-wait-error\\n" >&2; }; export -f sleep; /bin/bash "$1"',
+          "fixture",
+          command,
+        ],
+        { encoding: "utf8", env: commandEnv },
+      )
+    }
+    const log = readFileSync(join(out, "collector.log"), "utf8")
+    expect(log).toMatch(/phase=entry.*utc=.*pid=.*tty=/)
+    if (scenario === "waiting") {
+      expect(result.status).toBe(1)
+      expect(log).toContain("early-wait-error")
+      expect(log).toContain("Receipt self-parse never succeeded")
+      expect(log).not.toContain("phase=receipt-ready")
+    } else {
+      expect(log).toContain("phase=receipt-ready")
+      if (scenario === "bad-receipt" || scenario === "editor-bad-receipt") {
+        expect(result.status).toBe(1)
+        expect(log).toContain("Receipt has no launch run ID")
+        expect(log).not.toContain("phase=collector-invoked")
+      } else {
+        // AC2: the real CLI must pass the selection to the collector, before any probe callback.
+        if (scenario === "selected") {
+          expect(JSON.parse(readFileSync(join(out, "selection.json"), "utf8"))).toEqual({
+            ids: ["device.primary-da"],
+          })
+        }
+        expect(log).toContain("phase=run-id-parsed")
+        expect(log).toContain("phase=collector-invoked")
+        expect(Number(readFileSync(priority, "utf8"))).toBeGreaterThanOrEqual(10)
+        if (!editor) {
+          expect(readFileSync(commandEnv.HOSTED_NICE_REQUEST, "utf8").split("\0").slice(0, -1)).toEqual(["-n", "10"])
+        }
+        expect(log).toContain("collector-first\ncollector-second\n")
+        expect(log).toContain("phase=collector-exited status=7")
+        expect(readFileSync(join(out, "collector-exit"), "utf8")).toBe("7\n")
+        expect(String(result!.stdout).replace(/\r\n/g, "\n")).toBe("probe-stdout\n")
+        if (editor) {
+          const child = JSON.parse(readFileSync(join(out, "child.json"), "utf8")) as {
+            reading: unknown
+            marker?: string
+            control?: string
+            capture?: string
+          }
+          expect(child.capture).toBe("b".repeat(32))
+          expect(child.marker).toBe(
+            scenario === "editor-missing" ? undefined : scenario === "editor-unequal" ? "d".repeat(32) : launchId,
+          )
+          if (scenario === "editor-missing" || scenario === "editor-unequal") {
+            expect(child.reading).toEqual({
+              status: "unavailable",
+              reason: "TERM_FEATURES child environment lacks this run's clean-launch marker and run control",
+            })
+            expect(child.control).toBe("a".repeat(32))
+          } else {
+            expect(child.reading).toMatchObject({
+              status: "measured",
+              runId: launchId,
+              launchMarker: launchId,
+              present: scenario !== "editor-absent",
+              value: scenario === "editor-present" ? "terminal-own-export" : "",
+            })
+          }
+        }
+        expect(readFileSync(join(out, "invocation"), "utf8").split("\0").slice(0, -1)).toEqual([
+          "test",
+          "--output",
+          join(out, "run.json"),
+          ...(scenario === "selected" ? ["--probe-ids", '["device.primary-da"]'] : []),
+          "unset",
+          "b".repeat(32),
+          editor && scenario !== "editor-missing" && scenario !== "editor-unequal" ? launchId : "a".repeat(32),
+        ])
+      }
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// A successful display-capture command proves no app window. Exercise the existing evidence
+// block with platform command responses, keeping real subprocess capture and artifact writes.
+// Terminal acquisition can refuse with collector exit0; the older app cases supply iTerm timestamps
+// and cannot catch skipped diagnostics or a lost collection interval/identity in that success path.
+test.each([
+  { appId: "terminal-app", missingLaunch: false, collectOutcome: "success", expectedExit: 0 },
+  { appId: "terminal-app", missingLaunch: true, collectOutcome: "success", expectedExit: 0 },
+  { appId: "warp", missingLaunch: false, collectOutcome: "failure", expectedExit: 0 },
+  { appId: "iterm2", missingLaunch: false, collectOutcome: "failure", expectedExit: 1 },
+  { appId: "cmux", missingLaunch: false, collectOutcome: "failure", expectedExit: 0 },
+  { appId: "cursor", missingLaunch: false, collectOutcome: "failure", expectedExit: 0 },
+  { appId: "com.microsoft.VSCode", missingLaunch: false, collectOutcome: "failure", expectedExit: 0 },
+  { appId: "cursor", missingLaunch: true, collectOutcome: "failure", expectedExit: 1 },
+  { appId: "cursor", missingLaunch: true, collectOutcome: "success", expectedExit: 0 },
+  // 34597: VSCode's evidence capture (a 42-minute log window killed at its 20 s wall) failed run 44138709249's job
+  // after a successful collection; an editor's successful collection keeps its outcome, as Cursor's does.
+  { appId: "com.microsoft.VSCode", missingLaunch: true, collectOutcome: "failure", expectedExit: 1 },
+  { appId: "com.microsoft.VSCode", missingLaunch: true, collectOutcome: "success", expectedExit: 0 },
+])(
+  "$appId diagnostics preserve collection outcome (missing launch: $missingLaunch, collect: $collectOutcome)",
+  ({ appId, missingLaunch, collectOutcome, expectedExit }) => {
+    const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+    const step = workflow.jobs["measure-macos"].steps.find(
+      (row: { name?: string }) => row.name === "Preserve terminal launch failure evidence",
+    )
+    expect(step, "existing failure owner includes Warp").toBeDefined()
+    expect(step.if).toContain("matrix.id == 'warp'")
+    const editor = appId === "cursor" || appId === "com.microsoft.VSCode"
+    const terminal = appId === "terminal-app"
+    if (editor) {
+      const close = workflow.jobs["measure-macos"].steps.find(
+        (row: { name?: string }) => row.name === "Retain editor launch files and close only its owned GUI",
+      )
+      expect(close).toBeDefined()
+      expect(workflow.jobs["measure-macos"].steps.indexOf(step)).toBeLessThan(
+        workflow.jobs["measure-macos"].steps.indexOf(close),
+      )
+      expect(close.if).toContain("always()")
+    }
+    const source = (step.run as string).match(/^bun --eval '([\s\S]*)'\s*$/)?.[1]
+    expect(source).toBeDefined()
+    const directory = mkdtempSync(join(tmpdir(), "hosted-failure-"))
+    const out = join(directory, "measurement-artifacts")
+    mkdirSync(out)
+    writeFileSync(
+      join(out, "warp-launch-process.json"),
+      JSON.stringify({ childPid: 4242, name: "fixture", launchStart: "2026-10-20T02:00:00Z" }),
+    )
+    const editorLaunch = {
+      appId,
+      run: { id: "a".repeat(32), directory: "/fixture/owned-run" },
+      terminalWindow: {
+        provider: "cli-process",
+        ownerPid: 4242,
+        executablePath: "/Applications/Editor.app/Contents/MacOS/Editor",
+        marker: { flag: "--user-data-dir", value: "/fixture/owned-run/profile" },
+        tty: "/dev/ttys001",
+        // 34597: the launcher's measured owner birth; failure evidence queries only this interval.
+        ownerBirth: {
+          pid: 4242,
+          startedAtEpochSeconds: Date.parse("2026-10-20T02:00:00Z") / 1000,
+          observedAt: "2026-10-20T02:00:12.255Z",
+        },
+      },
+    }
+    if (!missingLaunch) writeFileSync(join(out, "editor-launch.json"), JSON.stringify(editorLaunch))
+    const collectorAncestry =
+      "Hosted Darwin measured process ancestry: 4244:bun </fixture/bun> <- 4242:/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal </System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal> <- 1:/sbin/launchd </sbin/launchd>"
+    if (terminal) {
+      writeFileSync(join(out, "collector-exit"), "0\n")
+      writeFileSync(join(out, "collector.log"), collectorAncestry + "\n")
+    }
+    if (!terminal || !missingLaunch) {
+      writeFileSync(
+        join(out, "host-measured.json"),
+        JSON.stringify({
+          runId: "b".repeat(32),
+          appLaunch: {
+            bundlePath: terminal ? "/System/Applications/Utilities/Terminal.app" : "/Applications/cmux.app",
+            executablePath: terminal
+              ? "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+              : "/Applications/cmux.app/Contents/MacOS/cmux",
+          },
+        }),
+      )
+    }
+    const windows = [
+      {
+        id: 37,
+        ownerPid: 4242,
+        layer: 0,
+        bounds: { x: 282, y: 43, width: 460, height: 639 },
+        sharingState: 0,
+        memoryUsage: 2368,
+      },
+    ]
+    const prelude = `const originalSpawn = Bun.spawn;
+    Bun.spawn = (argv, options) => {
+      const command = argv[0];
+      if (command.endsWith("screencapture")) require("node:fs").writeFileSync(argv.at(-1), "fixture unclassified image bytes");
+      const output = command.endsWith("osascript") ? ${JSON.stringify(JSON.stringify(windows))}
+        : command.endsWith("ps") ? "PID PPID PGID TTY COMM\\n4242 1 4242 ?? stable\\n"
+        : command.endsWith("log") ? "[]" : "";
+      return originalSpawn(["/bin/bash", "-c", "printf '%s' \\\"$1\\\"", "fixture", output], options);
+    };\n`
+    try {
+      const result = spawnSync(BUN, ["--eval", prelude + source], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          APP_ID: appId,
+          COLLECT_OUTCOME: collectOutcome,
+          RUNNER_TEMP: directory,
+          GITHUB_WORKSPACE: root,
+          COLLECT_STARTED_AT: "2026-10-20T02:00:00Z",
+          ITERM_LAUNCH_START: terminal ? "" : "2026-10-20T02:00:00Z",
+          ITERM_LAUNCH_END: terminal ? "" : "2026-10-20T02:00:01Z",
+        },
+      })
+      expect(result.status, result.stderr).toBe(expectedExit)
+      expect(step.env.COLLECT_OUTCOME).toBe("${{ steps.collect.outcome }}")
+      const prefix = appId === "iterm2" ? "iterm" : appId === "com.microsoft.VSCode" ? "vscode" : appId
+      const summary = JSON.parse(readFileSync(join(out, `${prefix}-failure-evidence.json`), "utf8"))
+      expect(summary).toMatchObject({
+        appId,
+        childPid: appId === "warp" ? 4242 : null,
+        screenContent: "unmeasured: inspect raw display for blank or desktop-only content; not owned-window proof",
+      })
+      const census = JSON.parse(readFileSync(join(out, `${prefix}-windows.json`), "utf8"))
+      expect(census).toHaveProperty("stdout.text", JSON.stringify(windows))
+      expect(census).toHaveProperty("stdout.omittedBytes", 0)
+      if (appId !== "iterm2") {
+        expect(JSON.parse(readFileSync(join(out, `${prefix}-processes.json`), "utf8"))).toHaveProperty(
+          "stdout.text",
+          expect.stringContaining("4242"),
+        )
+      }
+      const log = JSON.parse(readFileSync(join(out, `${prefix}-log.json`), "utf8"))
+      expect(log).toHaveProperty("argv", expect.arrayContaining(["2026-10-20 02:00:00+0000"]))
+      expect(log).toHaveProperty("stdout.text", "[]")
+      if (editor && !missingLaunch) {
+        expect(summary).toHaveProperty("editorLaunch", editorLaunch)
+        // 34597: the log window is the owner's birth through its observation, never the whole collect step.
+        expect(summary).toHaveProperty("intervalSource", "editor-owner-birth-through-observation")
+        expect(log).toHaveProperty(
+          "argv",
+          expect.arrayContaining(["2026-10-20 02:00:00+0000", "2026-10-20 02:00:13+0000"]),
+        )
+      }
+      if (editor && missingLaunch) {
+        expect(summary).toHaveProperty("intervalSource", "collect-step-start-through-failure-evidence")
+      }
+      if (appId === "cmux") expect(summary).toHaveProperty("receiptRunId", "b".repeat(32))
+      if (terminal) {
+        // Existing artifact transport retains ancestry and collector status; narrowing diagnostics
+        // must neither duplicate its parser nor turn missing context into a failed collection.
+        expect(readFileSync(join(out, "collector.log"), "utf8")).toBe(collectorAncestry + "\n")
+        expect(readFileSync(join(out, "collector-exit"), "utf8")).toBe("0\n")
+        expect(summary).toHaveProperty("intervalSource", "collect-step-start-through-failure-evidence")
+        expect(log).toHaveProperty(
+          "argv",
+          expect.arrayContaining([expect.stringContaining('process == "WindowServer"')]),
+        )
+        if (!missingLaunch) {
+          expect(summary).toHaveProperty("receiptRunId", "b".repeat(32))
+          expect(summary).toHaveProperty(
+            "appLaunch.executablePath",
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+          )
+        }
+      }
+      if (missingLaunch) {
+        expect(summary).toHaveProperty("failures", [expect.objectContaining({ label: "launch-record" })])
+        expect(result.stderr).toContain("launch identity unmeasured")
+      } else if (appId === "iterm2") {
+        // This fixture deliberately has no collector ancestry; keep older diagnostics despite it.
+        expect(summary).toHaveProperty("failures", [expect.objectContaining({ label: "native-state" })])
+      } else expect(summary).toHaveProperty("failures", [])
+      // Editors and cmux retain hand-read evidence on both outcomes, before owned cleanup.
+      // Evaluate the workflow's existing boolean expression with a successful collect step;
+      // executing the body alone would miss a GitHub condition that skips all this evidence.
+      expect(
+        runInNewContext(step.if, {
+          always: () => true,
+          failure: () => false,
+          matrix: { id: appId },
+          steps: { collect: { outputs: { iterm_failure: "" } } },
+        }),
+      ).toBe(terminal || editor || appId === "cmux")
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  },
+)
+
+// 34687: run 44178738960's cmux job measured all 273 rows, then went red because this always-run evidence step's
+// log show spanned the whole 44-minute collect step and was killed at its 20 s wall. The window now ends at the
+// measured receipt, and a capture killed at its wall after a successful collection is named, not fatal.
+test.each([
+  {
+    collectOutcome: "success",
+    screenFails: false,
+    censusHangs: false,
+    expectedExit: 0,
+    verdict: "non-fatal: the collection succeeded",
+  },
+  { collectOutcome: "failure", screenFails: false, censusHangs: false, expectedExit: 1, verdict: "fails this step" },
+  { collectOutcome: "success", screenFails: true, censusHangs: false, expectedExit: 1, verdict: "fails this step" },
+  // The window census is the owned-window evidence: its wall kill stays fatal even after a good collection.
+  { collectOutcome: "success", screenFails: false, censusHangs: true, expectedExit: 1, verdict: "fails this step" },
+])(
+  "cmux evidence bounds its log to the receipt and names a wall-killed capture (collect: $collectOutcome, screen fails: $screenFails, census hangs: $censusHangs)",
+  ({ collectOutcome, screenFails, censusHangs, expectedExit, verdict }) => {
+    const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+    const step = workflow.jobs["measure-macos"].steps.find(
+      (row: { name?: string }) => row.name === "Preserve terminal launch failure evidence",
+    )
+    const source = (step.run as string).match(/^bun --eval '([\s\S]*)'\s*$/)?.[1]
+    expect(source).toBeDefined()
+    const directory = mkdtempSync(join(tmpdir(), "hosted-evidence-timeout-"))
+    const out = join(directory, "measurement-artifacts")
+    mkdirSync(out)
+    const summaryFile = join(directory, "step-summary.md")
+    writeFileSync(
+      join(out, "host-measured.json"),
+      JSON.stringify({
+        runId: "b".repeat(32),
+        collectedAt: "2026-11-17T21:53:07.735Z",
+        appLaunch: {
+          bundlePath: "/Applications/cmux.app",
+          executablePath: "/Applications/cmux.app/Contents/MacOS/cmux",
+        },
+      }),
+    )
+    const windows = [{ id: 37, ownerPid: 4242, layer: 0, bounds: { x: 0, y: 0, width: 460, height: 639 } }]
+    // The log command outlives its wall; the 10 s and 20 s walls are shortened so a kill happens inside the test.
+    const prelude = `const originalSpawn = Bun.spawn, originalTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...rest) => originalTimeout(fn, ms >= 10000 ? 200 : ms, ...rest);
+    Bun.spawn = (argv, options) => {
+      const command = argv[0];
+      if (command.endsWith("log")) return originalSpawn(["/bin/sleep", "30"], options);
+      if (command.endsWith("osascript") && ${censusHangs}) return originalSpawn(["/bin/sleep", "30"], options);
+      if (command.endsWith("screencapture")) {
+        if (${screenFails}) return originalSpawn(["/bin/bash", "-c", "exit 1"], options);
+        require("node:fs").writeFileSync(argv.at(-1), "fixture image bytes");
+      }
+      const output = command.endsWith("osascript") ? ${JSON.stringify(JSON.stringify(windows))}
+        : command.endsWith("ps") ? "PID PPID PGID TTY COMM\\n4242 1 4242 ?? cmux\\n" : "";
+      return originalSpawn(["/bin/bash", "-c", "printf '%s' \\\"$1\\\"", "fixture", output], options);
+    };\n`
+    try {
+      const result = spawnSync(BUN, ["--eval", prelude + source], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          APP_ID: "cmux",
+          COLLECT_OUTCOME: collectOutcome,
+          RUNNER_TEMP: directory,
+          GITHUB_WORKSPACE: root,
+          GITHUB_STEP_SUMMARY: summaryFile,
+          COLLECT_STARTED_AT: "2026-11-17T21:52:58Z",
+          ITERM_LAUNCH_START: "",
+          ITERM_LAUNCH_END: "",
+        },
+      })
+      expect(result.status, result.stderr).toBe(expectedExit)
+      const log = JSON.parse(readFileSync(join(out, "cmux-log.json"), "utf8")) as { argv: string[] }
+      // Collect start through the measured receipt (whole final second included), not through this step.
+      expect(log.argv).toEqual(expect.arrayContaining(["2026-11-17 21:52:58+0000", "2026-11-17 21:53:08+0000"]))
+      expect(log).toHaveProperty("outerTimedOut", true)
+      const evidence = JSON.parse(readFileSync(join(out, "cmux-failure-evidence.json"), "utf8")) as {
+        failures: unknown[]
+      }
+      expect(evidence).toHaveProperty("intervalSource", "collect-step-start-through-measured-receipt")
+      expect(evidence.failures).toContainEqual({
+        label: "log",
+        error: "Error: log capture failed (killed at its 20000 ms wall)",
+        timedOut: true,
+      })
+      if (screenFails) expect(evidence.failures).toContainEqual(expect.objectContaining({ label: "screen" }))
+      if (censusHangs) {
+        expect(evidence.failures).toContainEqual(expect.objectContaining({ label: "windows", timedOut: true }))
+      }
+      const summary = readFileSync(summaryFile, "utf8")
+      expect(summary).toContain(`cmux launch evidence incomplete (${verdict})`)
+      expect(summary).toContain("log: Error: log capture failed (killed at its 20000 ms wall)")
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  },
+)
+
+// 30729: Terminal must be launched and closed through the owned-window helpers, not `open -a`, and the
+// close has to survive collection failure so a hosted job never leaves a Terminal window behind.
+test("hosted Terminal launch owns its window and closes only it before upload", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const steps = workflow.jobs["measure-macos"].steps as Array<{
+    name?: string
+    if?: string
+    run?: string
+    uses?: string
+  }>
+  const collect = steps.find((step) => step.name === "Launch, emit the receipt, and collect as the last mutating step")
+  expect(collect, "the existing launch step owns the terminal arm").toBeDefined()
+  expect(collect?.run).toContain("launchTerminalWindow")
+  expect(collect?.run).toContain("terminal-launch.json")
+  expect(collect?.run).not.toContain('open -a "$APP_BUNDLE"')
+  const close = steps.find((step) => step.name === "Close the owned Terminal window before upload")
+  expect(close, "terminal-app has a sibling owned close").toBeDefined()
+  expect(close?.if).toContain("always()")
+  expect(close?.if).toContain("matrix.id == 'terminal-app'")
+  expect(close?.run).toContain("closeOwnedTerminalWindow")
+  expect(close?.run).toContain("terminal-window-disposal.json")
+  // #33152 (@cto 088a3204): the close's own returned proof is kept, and a failed close leaves its reason by name.
+  expect(close?.run).toContain("const closeProof = JSON.parse(closeOwnedTerminalWindow(terminalWindow))")
+  expect(close?.run).toContain("remaining, closeProof")
+  expect(close?.run).toContain("terminal-window-close-failure.json")
+  // A launch that ran and recorded nothing must fail loudly, never read as "no launch happened".
+  expect(close?.run).toContain("launcher.log")
+  expect(close?.run).toContain("recorded no owned window")
+  const upload = steps.find((step) => step.uses === "actions/upload-artifact@v4")
+  expect(upload).toBeDefined()
+  expect(steps.indexOf(close!)).toBeLessThan(steps.indexOf(upload!))
+})
+
+// #33152: the close step's side files never reached run.json, so a placed Terminal.app record could
+// not show its owned window was opened by this run and is gone. Run the finalise step the way the
+// runner does: it must refuse by name with ::error:: and exit 1, or carry both entries into run.json.
+test("hosted Terminal finalise step carries launch and disposal into run.json or fails the job by name", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const steps = workflow.jobs["measure-macos"].steps as Array<{
+    name?: string
+    if?: string
+    run?: string
+    uses?: string
+  }>
+  const collect = steps.find((step) => step.name === "Launch, emit the receipt, and collect as the last mutating step")
+  expect(collect?.run).toContain("launchTerminalWindowCensus")
+  const close = steps.find((step) => step.name === "Close the owned Terminal window before upload")
+  const finalise = steps.find((step) => step.name === "Finalise the run record with the owned Terminal window")
+  const upload = steps.find((step) => step.uses === "actions/upload-artifact@v4")
+  expect(finalise?.if).toBe("always() && matrix.id == 'terminal-app'")
+  expect(steps.indexOf(close!)).toBe(steps.indexOf(finalise!) - 1)
+  expect(steps.indexOf(finalise!)).toBeLessThan(steps.indexOf(upload!))
+
+  const temp = mkdtempSync(join(tmpdir(), "terminal-finalise-"))
+  try {
+    const out = join(temp, "measurement-artifacts")
+    mkdirSync(out)
+    writeFileSync(join(out, "run.json"), JSON.stringify({ runId: "hosted-1", rawReplies: {} }))
+    const step = () =>
+      spawnSync("bash", ["-e", "-c", finalise!.run!], {
+        cwd: root,
+        env: { ...process.env, RUNNER_TEMP: temp },
+        encoding: "utf8",
+      })
+    const refused = step()
+    expect(refused.status).toBe(1)
+    expect(refused.stdout).toContain(
+      "::error::owned Terminal window: terminal-launch.json is absent, so this run opened no window it can name",
+    )
+    const tty = "/dev/ttys003"
+    writeFileSync(
+      join(out, "terminal-launch.json"),
+      JSON.stringify({
+        appId: "terminal-app",
+        terminalWindow: { provider: "terminal-app", windowId: 14, tty },
+        beforeIds: [],
+        afterIds: [14],
+        newIds: [{ windowId: 14, tabCount: 1, tty }],
+      }),
+    )
+    writeFileSync(
+      join(out, "terminal-window-disposal.json"),
+      JSON.stringify({ appId: "terminal-app", windowId: 14, tty, remaining: 0 }),
+    )
+    const carried = step()
+    expect(carried.stderr).toBe("")
+    expect(carried.status).toBe(0)
+    const run = JSON.parse(readFileSync(join(out, "run.json"), "utf8")) as {
+      runId: string
+      rawReplies: Record<string, string>
+    }
+    expect(run.runId).toBe("hosted-1")
+    expect(Object.keys(run.rawReplies).sort()).toEqual(["collector.windowDisposal", "collector.windowLaunchProof"])
+  } finally {
+    // raw-delete-allow: temp is this test's own mkdtemp scratch root
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+// 30729 P0: the terminal-app arm read COMMAND_PATH from a bun --eval child while the shell never
+// exported it, so the child got undefined and AppleScript ran `do script undefined`. Run the arm the
+// way bash does and hand it a bun stand-in that records what the child really receives.
+test("the hosted terminal-app arm hands the collector command path to its child", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const steps = workflow.jobs["measure-macos"].steps as Array<{ name?: string; run?: string }>
+  const collect = steps.find((step) => step.name === "Launch, emit the receipt, and collect as the last mutating step")
+  expect(collect?.run, "the launch step exists").toBeTypeOf("string")
+  const arm = /^[ ]*terminal-app\)\n([\s\S]*?)^[ ]*;;$/mu.exec(collect!.run!)?.[0]
+  expect(arm, "the terminal-app case arm exists").toBeTypeOf("string")
+  const directory = mkdtempSync(join(tmpdir(), "hosted-terminal-arm-"))
+  try {
+    const bin = join(directory, "bin")
+    mkdirSync(bin)
+    mkdirSync(join(directory, "out"))
+    // The stand-in is the child `bun --eval`: it records the environment and body it was given.
+    writeFileSync(
+      join(bin, "bun"),
+      `#!/bin/bash\nenv > "${directory}/child-env"\nprintf '%s' "$2" > "${directory}/child-body"\n`,
+      { mode: 0o755 },
+    )
+    // The arm sees only the step env and whatever the run script exports or passes inline.
+    const result = spawnSync(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail\nOUT="${directory}/out"\nCOMMAND_PATH="$RUNNER_TEMP/collect.command"\ncase "terminal-app" in\n${arm}\nesac`,
+      ],
+      { encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin`, RUNNER_TEMP: directory, APP_ID: "terminal-app" } },
+    )
+    expect(result.status, result.stderr).toBe(0)
+    const commandPath = join(directory, "collect.command")
+    // Red on 6c6def1e2: the child inherited no COMMAND_PATH at all.
+    expect(readFileSync(join(directory, "child-env"), "utf8")).toContain(`COMMAND_PATH=${commandPath}\n`)
+    expect(readFileSync(join(directory, "child-body"), "utf8")).toContain(
+      "launchTerminalWindowCensus(process.env.COMMAND_PATH)",
+    )
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// The actual shared DMG caller must verify Warp before mount/copy, without changing Alacritty's operation.
+test("shared hosted DMG caller rejects altered pinned bytes before install and preserves Alacritty arguments", async () => {
+  const workflow = readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")
+  const source = workflow.split("<<'HOSTED_DMG_INSTALL'\n")[1]?.split("\n          HOSTED_DMG_INSTALL")[0]
+  expect(source, "the production shared DMG caller exists").toBeDefined()
+  const bytes = new TextEncoder().encode("altered Warp DMG")
+  const actual = createHash("sha256").update(bytes).digest("hex")
+  const launched: string[][] = []
+  const retained = new Map<string, string>()
+  const run = (app: string) =>
+    runInNewContext(`(async () => {${source}\n})()`, {
+      process: { env: { APP_ID: app, RUNNER_TEMP: "/runner", WARP_STABLE_VERSION: "v0.2026.11.18.08.17.stable_05" } },
+      Bun: {
+        spawn: (argv: string[]) => {
+          launched.push(argv)
+          return { exited: Promise.resolve(0) }
+        },
+        file: () => ({ arrayBuffer: async () => bytes.buffer }),
+      },
+      Uint8Array,
+      require: (id: string) => {
+        if (id === "node:crypto") return { createHash }
+        if (id === "node:fs") {
+          return {
+            writeFileSync: (path: string, value: string) => retained.set(path, value),
+            copyFileSync: () => {
+              throw new Error("altered bytes reached artifact copying")
+            },
+          }
+        }
+        throw new Error(`Unexpected DMG dependency: ${id}`)
+      },
+    })
+  for (const [app, expectedSha256] of [
+    ["warp", "56c7caf4137c41adad30229601aaacd26a19b5a6cee59f82b5ef38381fa41883"],
+    ["cmux", "18e8848e19d4e08ff0aefb30f180fdb3eafb3f32f0b361394351a58e505d397f"],
+  ]) {
+    await expect(run(app!)).rejects.toThrow(`expected ${expectedSha256}, actual ${actual}`)
+    expect(launched.map((argv) => argv[0])).toEqual(["curl"])
+    // The pinned Warp bytes must use the verified static release locator; the old redirect returned 404.
+    if (app === "warp") {
+      expect(launched[0]).toEqual([
+        "curl",
+        "--location",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "https://releases.warp.dev/stable/v0.2026.11.18.08.17.stable_05/Warp.dmg",
+        "--output",
+        "/runner/Warp.dmg",
+      ])
+    }
+    expect(JSON.parse(retained.get(`/runner/measurement-artifacts/${app}-installer.json`)!)).toMatchObject({
+      expectedSha256,
+      actualSha256: actual,
+    })
+    launched.length = 0
+  }
+  await run("alacritty")
+  expect(launched).toEqual([
+    [
+      "curl",
+      "--location",
+      "--fail",
+      "--silent",
+      "--show-error",
+      "https://github.com/alacritty/alacritty/releases/download/v0.17.0/Alacritty-v0.17.0.dmg",
+      "--output",
+      "/runner/Alacritty.dmg",
+    ],
+    ["hdiutil", "attach", "/runner/Alacritty.dmg", "-mountpoint", "/Volumes/Alacritty"],
+    ["cp", "-R", "/Volumes/Alacritty/Alacritty.app", "/Applications/"],
+    ["hdiutil", "detach", "/Volumes/Alacritty"],
+  ])
+})
+
+test("cmux hosted caller quotes the first-surface command before one cold GUI open", async () => {
+  const workflow = readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")
+  const source = workflow.split("<<'HOSTED_CMUX_START'\n")[1]?.split("\n          HOSTED_CMUX_START")[0]
+  expect(source, "the production cmux launch caller exists").toBeDefined()
+  const command = "/runner/Alice's files/collect.command"
+  const writes = new Map<string, string>()
+  const events: string[] = []
+  const launches: string[][] = []
+  const native: string[][] = []
+  let setupFailure = ""
+  let runId = "0123456789abcdef0123456789abcdef"
+  let pgrepStatus = 1
+  const run = (status: number) =>
+    runInNewContext(`(async () => {${source}\n})()`, {
+      process: {
+        cwd: () => root,
+        env: {
+          COMMAND_PATH: command,
+          APP_BUNDLE: "/Applications/cmux.app",
+          RUNNER_TEMP: "/runner",
+          TERMINFO_LAUNCH_RUN_ID: runId,
+        },
+      },
+      Bun: {
+        spawn: (argv: string[]) => {
+          events.push("launch")
+          launches.push(argv)
+          return { exited: Promise.resolve(status) }
+        },
+      },
+      require: (id: string) => {
+        if (id === "node:fs") {
+          return {
+            mkdirSync: () => {},
+            writeFileSync: (path: string, value: string) => {
+              events.push(path.endsWith("/ghostty/config") ? "config" : "evidence")
+              writes.set(path, value)
+            },
+          }
+        }
+        if (id === "node:path") return { join }
+        if (id === "node:os") return { homedir: () => "/Users/runner" }
+        if (id === "node:child_process") {
+          return {
+            spawnSync: (file: string, args: string[]) => {
+              native.push([file, ...args])
+              events.push(`native:${args[0]}`)
+              if (file === "/usr/bin/pgrep") return { status: pgrepStatus, stdout: "", stderr: "" }
+              if (setupFailure === "write" && args[0] === "write") {
+                return { status: 9, stdout: "", stderr: "fixture preference write denied" }
+              }
+              const stdout = file.endsWith("PlistBuddy")
+                ? args[1] === "Print :CFBundleIdentifier"
+                  ? "fixture.installed.cmux"
+                  : "0.65.2"
+                : args[0] === "read-type"
+                  ? setupFailure === "type"
+                    ? "Type is boolean"
+                    : "Type is string"
+                  : args[0] === "read"
+                    ? setupFailure === "value"
+                      ? "false"
+                      : "0.65.1"
+                    : ""
+              return { status: 0, stdout, stderr: "" }
+            },
+          }
+        }
+        if (id.endsWith("/daemon-client.ts")) return { shellQuote }
+        throw new Error(`Unexpected cmux launch dependency: ${id}`)
+      },
+    })
+  await run(0)
+  expect(native).toEqual([
+    ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleIdentifier", "/Applications/cmux.app/Contents/Info.plist"],
+    [
+      "/usr/libexec/PlistBuddy",
+      "-c",
+      "Print :CFBundleShortVersionString",
+      "/Applications/cmux.app/Contents/Info.plist",
+    ],
+    ["/usr/bin/defaults", "write", "fixture.installed.cmux", "cmux.cloud.welcome.seenVersion", "-string", "0.65.1"],
+    ["/usr/bin/defaults", "read", "fixture.installed.cmux", "cmux.cloud.welcome.seenVersion"],
+    ["/usr/bin/defaults", "read-type", "fixture.installed.cmux", "cmux.cloud.welcome.seenVersion"],
+    // #38933 (@cto c743635d): the running-process refusal runs immediately before the open that carries the marker.
+    ["/usr/bin/pgrep", "-f", "--", "^/Applications/cmux.app/Contents/MacOS/"],
+  ])
+  expect(events.at(-2)).toBe("native:-f")
+  expect(events.at(-1)).toBe("launch")
+  expect(events.indexOf("native:write")).toBeLessThan(events.indexOf("launch"))
+  expect(events.indexOf("native:read-type")).toBeLessThan(events.indexOf("launch"))
+  expect(events.indexOf("evidence")).toBeLessThan(events.indexOf("launch"))
+  expect(events.indexOf("config")).toBeLessThan(events.indexOf("launch"))
+  expect(launches).toEqual([
+    [
+      "open",
+      "-a",
+      "/Applications/cmux.app",
+      "--env",
+      "TERMINFO_TERM_FEATURES_LAUNCH=0123456789abcdef0123456789abcdef",
+      "--env",
+      "TERMINFO_RUN_ID=0123456789abcdef0123456789abcdef",
+    ],
+  ])
+  expect(JSON.parse(writes.get("/runner/measurement-artifacts/cmux-launch-setup.json")!)).toMatchObject({
+    domain: "fixture.installed.cmux",
+    version: "0.65.2",
+    prepared: true,
+  })
+  const configured = writes
+    .get("/Users/runner/.config/ghostty/config")!
+    .trim()
+    .replace(/^initial-command = /, "")
+  const argv = spawnSync("/bin/bash", ["-c", `set -- ${configured}; printf '%s\\0' "$@"`], { encoding: "utf8" })
+  expect(argv.status, argv.stderr).toBe(0)
+  expect(argv.stdout.split("\0").slice(0, -1)).toEqual(["/bin/bash", command])
+  await expect(run(7)).rejects.toThrow(/open --env exited 7; no plain-open fallback/)
+  // A running cmux, or no receipt run id, refuses before any open: never a plain-open fallback.
+  launches.length = 0
+  pgrepStatus = 0
+  await expect(run(0)).rejects.toThrow(/cmux is running immediately before open/)
+  pgrepStatus = 1
+  runId = ""
+  await expect(run(0)).rejects.toThrow(/cmux clean-launch marker: no receipt run id/)
+  expect(launches).toHaveLength(0)
+  runId = "0123456789abcdef0123456789abcdef"
+  for (setupFailure of ["write", "type", "value"]) {
+    launches.length = 0
+    await expect(run(0)).rejects.toThrow(/cmux.*setup failed/)
+    expect(launches).toHaveLength(0)
+    expect(JSON.parse(writes.get("/runner/measurement-artifacts/cmux-launch-setup.json")!)).toHaveProperty(
+      "prepared",
+      false,
+    )
+  }
+})
+
+// Setup must finish before the cold GUI launch. The old VM-only YAML test could not
+// detect a failed/mistyped preference write or an already-used host. Keep its real
+// YAML/quoting assertions in this caller test; no production injection seam is added.
+test.each([
+  "success",
+  "wrong-domain",
+  "running",
+  "present",
+  "before-error",
+  "write-error",
+  "wrong-value",
+  "wrong-type",
+  "restore-write-error",
+  "restore-wrong-value",
+  "restore-wrong-type",
+  // 33000: SnackbarEnabled=false (the sticky command header off) must be written and read back as the string false.
+  "snackbar-write-error",
+  "snackbar-wrong-value",
+  "snackbar-wrong-type",
+  // #34899: the block-chrome criterion run leaves SnackbarEnabled at stock and writes nothing.
+  "stock-chrome",
+  // #34899 setup refusal: a fresh runner has never run Warp, so SnackbarEnabled is absent and `read-type` exits 1.
+  "snackbar-absent",
+  "existing-settings",
+] as const)("Warp hosted caller prepares only the fresh Stable domain: %s", (scenario) => {
+  const workflow = readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")
+  const source = workflow.split("<<'HOSTED_WARP_START'\n")[1]?.split("\n          HOSTED_WARP_START")[0]
+  expect(source, "the production Warp launch caller exists").toBeDefined()
+  const directory = mkdtempSync(join(tmpdir(), "warp-setup-"))
+  const out = join(directory, "measurement-artifacts")
+  const home = join(directory, "home")
+  const bin = join(directory, "bin")
+  const journal = join(directory, "events.jsonl")
+  const command = join(directory, "Alice's files", "collect.command")
+  for (const path of [out, home, bin, dirname(command)]) mkdirSync(path, { recursive: true })
+  writeFileSync(command, "the actual generated command bytes")
+  const settingsPath = join(home, ".warp", "settings.toml")
+  if (scenario === "existing-settings") {
+    mkdirSync(dirname(settingsPath), { recursive: true })
+    writeFileSync(settingsPath, "retained existing settings")
+  }
+  // Fixed absolute production commands are redirected to PATH shims only in this
+  // subprocess's platform boundary. The journal retains the original absolute argv.
+  const shim = `#!${BUN}
+const fs = require("node:fs");
+const name = require("node:path").basename(process.argv[1]);
+const args = process.argv.slice(2);
+const scenario = process.env.WARP_SETUP_SCENARIO;
+const key = args[2];
+const marker = process.env.RUNNER_TEMP + "/written-" + key;
+if (name === "PlistBuddy") console.log(scenario === "wrong-domain" ? "dev.warp.Warp-Preview" : "dev.warp.Warp-Stable");
+else if (name === "ps") console.log("PID COMM\\n" + (scenario === "running" ? "4242 /Applications/Warp.app/Contents/MacOS/stable" : scenario === "success" ? "1 /usr/libexec/fixture-process\\n".repeat(3000) + "9999 /fixture/census-end" : "1 /sbin/launchd"));
+else if (name === "defaults") {
+  if (args[0] === "write") {
+    if (scenario === "write-error" || (scenario === "restore-write-error" && key === "RestoreSession") || (scenario === "snackbar-write-error" && key === "SnackbarEnabled")) { console.error("fixture write denied"); process.exit(9); }
+    fs.writeFileSync(marker, args[4]);
+  } else if (args[0] === "read-type" && scenario === "snackbar-absent" && key === "SnackbarEnabled") { console.error("The domain/default pair of (dev.warp.Warp-Stable, " + key + ") does not exist"); process.exit(1); }
+  else if (args[0] === "read-type") console.log(scenario === "wrong-type" || (scenario === "restore-wrong-type" && key === "RestoreSession") || (scenario === "snackbar-wrong-type" && key === "SnackbarEnabled") ? "Type is boolean" : "Type is string");
+  else if (fs.existsSync(marker)) console.log(scenario === "wrong-value" ? "false" : (scenario === "restore-wrong-value" && key === "RestoreSession") || (scenario === "snackbar-wrong-value" && key === "SnackbarEnabled") ? "true" : fs.readFileSync(marker, "utf8"));
+  else if (scenario === "existing-settings" && key === "SettingsFileMigrationComplete") console.log("true");
+  else if (scenario === "present" || (scenario === "snackbar-wrong-type" && key === "SnackbarEnabled")) console.log("true");
+  else { console.error(scenario === "before-error" ? "fixture permission denied" : "The domain/default pair of (dev.warp.Warp-Stable, " + key + ") does not exist"); process.exit(1); }
+} else throw new Error("Unexpected platform shim " + name);
+`
+  for (const name of ["defaults", "PlistBuddy", "ps"]) writeFileSync(join(bin, name), shim, { mode: 0o700 })
+  const prelude = `
+const fsBoundary = require("node:fs");
+const childBoundary = require("node:child_process");
+const nativeSpawnSync = childBoundary.spawnSync;
+require("node:os").homedir = () => process.env.WARP_SETUP_HOME;
+childBoundary.spawnSync = (file, args, options) => {
+  fsBoundary.appendFileSync(process.env.WARP_SETUP_JOURNAL, JSON.stringify({event:"command", file, args}) + "\\n");
+  if (!["/usr/bin/defaults", "/usr/libexec/PlistBuddy", "/bin/ps"].includes(file)) throw new Error("Unexpected setup executable " + file);
+  return nativeSpawnSync(require("node:path").basename(file), args, options);
+};
+childBoundary.spawn = (file, args, options) => {
+  const setupPath = process.env.RUNNER_TEMP + "/measurement-artifacts/warp-onboarding-setup.json";
+  fsBoundary.appendFileSync(process.env.WARP_SETUP_JOURNAL, JSON.stringify({event:"launch", file, args, options, setupExists:fsBoundary.existsSync(setupPath), commandExists:fsBoundary.existsSync(process.env.RUNNER_TEMP + "/measurement-artifacts/collect.command")}) + "\\n");
+  return {pid:4242, unref() {}};
+};
+`
+  try {
+    const result = spawnSync("/bin/bash", ["-c", 'exec "$WARP_SETUP_BUN" --eval "$WARP_SETUP_SOURCE"'], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        COMMAND_PATH: command,
+        APP_BUNDLE: "/Applications/Warp.app",
+        RUNNER_TEMP: directory,
+        WARP_SETUP_SCENARIO: scenario,
+        WARP_BLOCK_CHROME: scenario === "stock-chrome" ? "true" : "",
+        WARP_SETUP_HOME: home,
+        WARP_SETUP_JOURNAL: journal,
+        WARP_SETUP_BUN: BUN,
+        WARP_SETUP_SOURCE: prelude + source,
+      },
+    })
+    type CallerEvent = { event: string; file: string; args: string[]; options?: unknown; setupExists?: boolean }
+    const events = readFileSync(journal, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as CallerEvent)
+    const launches = events.filter((row) => row.event === "launch")
+    const setup = JSON.parse(readFileSync(join(out, "warp-onboarding-setup.json"), "utf8")) as {
+      prepared: boolean
+      commands: Array<{ label: string; stdout: string }>
+      settingsFile: { path: string; exists: boolean }
+      snackbar?: {
+        mode: string
+        written: boolean
+        absent: boolean | null
+        before: string | null
+        type: string | null
+        restore: { performed: boolean; action: string | null; reason: string | null }
+      }
+    }
+    const preferenceCalls = events.filter((row) => row.file === "/usr/bin/defaults")
+    expect(
+      preferenceCalls.every(
+        (row) =>
+          row.args[1] === "dev.warp.Warp-Stable" &&
+          ["HasCompletedOnboarding", "RestoreSession", "SettingsFileMigrationComplete", "SnackbarEnabled"].includes(
+            row.args[2]!,
+          ),
+      ),
+    ).toBe(true)
+    if (
+      scenario !== "success" &&
+      scenario !== "existing-settings" &&
+      scenario !== "stock-chrome" &&
+      scenario !== "snackbar-absent"
+    ) {
+      expect(result.status, result.stderr).not.toBe(0)
+      expect(result.stderr).toContain("Warp unattended setup failed")
+      expect(launches).toHaveLength(0)
+      expect(setup.prepared).toBe(false)
+      if (["wrong-domain", "running", "present", "before-error"].includes(scenario)) {
+        expect(preferenceCalls.filter((row) => row.args[0] === "write")).toHaveLength(0)
+      }
+      if (scenario === "write-error" || scenario === "snackbar-write-error") {
+        expect(JSON.stringify(setup)).toContain("fixture write denied")
+      }
+      if (scenario === "snackbar-wrong-value") {
+        expect(JSON.stringify(setup)).toContain("snackbar-readback: expected exact string false")
+      }
+      if (scenario === "snackbar-wrong-type") {
+        expect(JSON.stringify(setup)).toContain("snackbar-type: expected string preference")
+      }
+      if (scenario === "before-error") expect(JSON.stringify(setup)).toContain("fixture permission denied")
+      return
+    }
+    expect(result.status, result.stderr).toBe(0)
+    expect(setup.prepared).toBe(true)
+    if (scenario === "success") {
+      expect(setup.commands.find((row) => row.label === "processes")?.stdout).toContain("9999 /fixture/census-end")
+    }
+    expect(setup.settingsFile).toEqual({ path: settingsPath, exists: scenario === "existing-settings" })
+    if (scenario === "existing-settings") {
+      expect(readFileSync(settingsPath, "utf8")).toBe("retained existing settings")
+      expect(setup.commands.find((row) => row.label === "migration-marker")?.stdout.trim()).toBe("true")
+    }
+    if (scenario === "stock-chrome") {
+      expect(setup.snackbar).toMatchObject({ mode: "stock", written: false })
+      expect(
+        preferenceCalls.filter((row) => row.args[0] === "write" && row.args[2] === "SnackbarEnabled"),
+      ).toHaveLength(0)
+      expect(preferenceCalls.filter((row) => row.args[0] === "read" && row.args[2] === "SnackbarEnabled")).toHaveLength(
+        1,
+      )
+    } else {
+      // 44405740954 died here: the absent key failed the whole setup in the mode that had never run in this shape.
+      if (scenario === "snackbar-absent") {
+        expect(setup.snackbar).toMatchObject({
+          mode: "hidden",
+          written: true,
+          absent: true,
+          before: null,
+          type: null,
+          restore: { performed: false, action: "delete" },
+        })
+        // The reason a human reads must say delete, not the generic "not restored", for an absent key.
+        expect(setup.snackbar?.restore.reason).toContain("defaults delete")
+      }
+      expect(preferenceCalls.map((row) => row.args)).toEqual([
+        ["read", "dev.warp.Warp-Stable", "HasCompletedOnboarding"],
+        ["read", "dev.warp.Warp-Stable", "SettingsFileMigrationComplete"],
+        ["read", "dev.warp.Warp-Stable", "RestoreSession"],
+        ["write", "dev.warp.Warp-Stable", "HasCompletedOnboarding", "-string", "true"],
+        ["read", "dev.warp.Warp-Stable", "HasCompletedOnboarding"],
+        ["read-type", "dev.warp.Warp-Stable", "HasCompletedOnboarding"],
+        ["write", "dev.warp.Warp-Stable", "RestoreSession", "-string", "false"],
+        ["read", "dev.warp.Warp-Stable", "RestoreSession"],
+        ["read-type", "dev.warp.Warp-Stable", "RestoreSession"],
+        ["read", "dev.warp.Warp-Stable", "SnackbarEnabled"],
+        ["read-type", "dev.warp.Warp-Stable", "SnackbarEnabled"],
+        ["write", "dev.warp.Warp-Stable", "SnackbarEnabled", "-string", "false"],
+        ["read", "dev.warp.Warp-Stable", "SnackbarEnabled"],
+      ])
+    }
+    expect(JSON.stringify(setup)).toContain("does not exist")
+    expect(readFileSync(join(out, "collect.command"), "utf8")).toBe("the actual generated command bytes")
+    const yaml = readFileSync(join(out, "warp-launch.yaml"), "utf8")
+    const config = parse(yaml)
+    expect(readFileSync(join(home, ".warp/launch_configurations", config.name + ".yaml"), "utf8")).toBe(yaml)
+    expect(config.windows).toHaveLength(1)
+    expect(config.windows[0].tabs).toHaveLength(1)
+    expect(config.windows[0].tabs[0].layout.cwd).toBe(root)
+    expect(config.windows[0].tabs[0].layout.commands).toHaveLength(1)
+    const quoted = config.windows[0].tabs[0].layout.commands[0].exec
+    const argv = spawnSync("/bin/bash", ["-c", `set -- ${quoted}; printf '%s\\0' "$@"`], { encoding: "utf8" })
+    expect(argv.status, argv.stderr).toBe(0)
+    expect(argv.stdout.split("\0").slice(0, -1)).toEqual(["/bin/bash", command])
+    expect(launches).toEqual([
+      {
+        event: "launch",
+        file: "/Applications/Warp.app/Contents/MacOS/stable",
+        args: ["warp://launch/" + config.name],
+        options: { detached: true, stdio: "inherit" },
+        setupExists: true,
+        commandExists: true,
+      },
+    ])
+    expect(JSON.parse(readFileSync(join(out, "warp-launch-process.json"), "utf8"))).toMatchObject({
+      name: config.name,
+      childPid: 4242,
+    })
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// Archive installation is irreversible within this job: changed downloaded bytes must never reach ditto.
+test("hosted editor installer reports both digests before installing altered archive bytes", async () => {
+  const workflow = readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")
+  const source = workflow.split("<<'HOSTED_EDITOR_INSTALL'\n")[1]?.split("\n          HOSTED_EDITOR_INSTALL")[0]
+  expect(source).toBeDefined()
+  const bytes = new TextEncoder().encode("altered downloaded archive")
+  const actual = createHash("sha256").update(bytes).digest("hex")
+  const launched: string[][] = []
+  const retained = new Map<string, string>()
+  await expect(
+    runInNewContext(`(async () => {${source}\n})()`, {
+      process: { arch: "arm64", env: { APP_ID: "cursor", RUNNER_TEMP: "/runner" } },
+      Bun: {
+        spawn: (argv: string[]) => {
+          launched.push(argv)
+          return { exited: Promise.resolve(0) }
+        },
+        file: () => ({ arrayBuffer: async () => bytes.buffer }),
+      },
+      Uint8Array,
+      require: (id: string) => {
+        if (id === "node:crypto") return { createHash }
+        if (id === "node:fs") return { writeFileSync: (path: string, data: string) => retained.set(path, data) }
+        throw new Error(`Unexpected installer dependency: ${id}`)
+      },
+    }),
+  ).rejects.toThrow(`expected 2d15a19927fe11ce177c2b67fa890ec43b2950f33b6be5dce770dc4a5c1364ae, actual ${actual}`)
+  expect(launched.map((argv) => argv[0])).toEqual(["curl"])
+  expect(JSON.parse(retained.get("/runner/measurement-artifacts/editor-installer.json")!)).toMatchObject({
+    actualSha256: actual,
+  })
+})
+
+// Existing source-launch tests cannot observe workflow command ordering or artifact retention.
+// Execute the actual inline hosted caller; its imported recipe remains owned by app.test.ts.
+test("hosted editor caller writes the TTY command before launch and retains no inherited secrets", async () => {
+  const workflow = readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")
+  const source = workflow.split("<<'HOSTED_EDITOR_START'\n")[1]?.split("\n          HOSTED_EDITOR_START")[0]
+  expect(source, "the production hosted editor caller exists").toBeDefined()
+  const events: string[] = []
+  const writes = new Map<string, string>()
+  // createProbeRun names the script with the run id (#30518 D2), so the retained copy must follow it.
+  const run = { id: "fixture-id", directory: "/private/run", scriptPath: "/private/run/serve-fixture-id.sh" }
+  const secret = "inherited-workflow-secret-sentinel"
+  const prepared = {
+    spawnPath: "/editor/helper",
+    args: ["--classic"],
+    env: { TOKEN: secret },
+    recipeEnvKeys: ["CURSOR_CLI_BLOCK_CURSOR_AGENT"],
+    identityPath: "/private/run/owner-tty.txt",
+  }
+  const window = { provider: "cli-process", ownerPid: 123, tty: "/dev/ttys001" }
+  await runInNewContext(`(async () => {${source}\n})()`, {
+    process: { cwd: () => root, env: { APP_ID: "cursor", RUNNER_TEMP: "/runner", EDITOR_COMMAND_PATH: "/template" } },
+    console: { log: (...args: unknown[]) => writes.set("console", JSON.stringify(args)) },
+    Bun: { sleep: async () => {} },
+    require: (id: string) => {
+      if (id === "node:fs") {
+        return {
+          existsSync: () => true,
+          readFileSync: () => "#!/bin/bash\nwait-for-collector-ready\ncollect-on-pty\n",
+          writeFileSync: (path: string, content: string) => {
+            events.push(`write:${path}`)
+            writes.set(path, content)
+          },
+        }
+      }
+      if (id.endsWith("/daemon-client.ts")) {
+        return { createProbeRun: () => run, shellQuote: (value: string) => JSON.stringify(value) }
+      }
+      if (id.endsWith("/app.ts")) {
+        return {
+          prepareCliLaunch: () => {
+            events.push("prepare")
+            return prepared
+          },
+          launchPreparedCli: () => {
+            events.push("launch")
+            return { proc: {}, identityPath: prepared.identityPath }
+          },
+          ownedCliProcessWindow: () => {
+            events.push("resolve")
+            return window
+          },
+        }
+      }
+      throw new Error(`Unexpected workflow dependency: ${id}`)
+    },
+  })
+  expect(events.indexOf("prepare")).toBeLessThan(events.indexOf(`write:${run.scriptPath}`))
+  expect(events.indexOf(`write:${run.scriptPath}`)).toBeLessThan(events.indexOf("launch"))
+  expect(events.indexOf("launch")).toBeLessThan(events.indexOf("resolve"))
+  const command = writes.get(run.scriptPath)!
+  expect(command.indexOf("owner-tty.txt")).toBeLessThan(command.indexOf("wait-for-collector-ready"))
+  expect(command).toContain("collect-on-pty")
+  expect(JSON.stringify([...writes])).not.toContain(secret)
+  const retained = JSON.parse(writes.get("/runner/measurement-artifacts/editor-launch.json")!)
+  expect(retained).toHaveProperty("terminalWindow", window)
+  const cleanup = workflow.split("<<'HOSTED_EDITOR_CLOSE'\n")[1]?.split("\n          HOSTED_EDITOR_CLOSE")[0]
+  expect(cleanup, "the production owned close caller exists").toBeDefined()
+  const closed: unknown[] = []
+  const copies: string[] = []
+  const retainedFiles = new Map<string, string>()
+  await runInNewContext(`(async () => {${cleanup}\n})()`, {
+    process: { cwd: () => root, env: { RUNNER_TEMP: "/runner" } },
+    console,
+    Bun: {
+      Glob: class {
+        async *scan() {
+          yield "cursor-profile/logs/exthost.log"
+        }
+      },
+    },
+    require: (id: string) => {
+      if (id === "node:crypto") return { createHash }
+      if (id === "node:path") return { basename, join, dirname }
+      if (id === "node:fs") {
+        return {
+          existsSync: () => true,
+          readFileSync: () => JSON.stringify(retained),
+          writeFileSync: (path: string, content: string) => retainedFiles.set(path, content),
+          mkdirSync: () => {},
+          copyFileSync: (_source: string, target: string) => {
+            copies.push(target)
+            events.push("copy")
+          },
+        }
+      }
+      if (id.endsWith("/terminal-app-window.ts")) {
+        return {
+          closeOwnedTerminalWindow: (owned: unknown) => {
+            closed.push(owned)
+            events.push("close")
+          },
+        }
+      }
+      throw new Error(`Unexpected cleanup dependency: ${id}`)
+    },
+  })
+  expect(copies).toContain("/runner/measurement-artifacts/editor-launch-files/serve-fixture-id.sh")
+  expect(copies).toContain("/runner/measurement-artifacts/editor-launch-files/cursor-profile/logs/exthost.log")
+  for (const path of [
+    "editor-activation.json",
+    "editor-request.json",
+    "editor-evaluations.jsonl",
+    "editor-reader-errors.jsonl",
+    "cursor-" + run.id + "/User/settings.json",
+  ]) {
+    expect(copies).toContain("/runner/measurement-artifacts/editor-launch-files/" + path)
+  }
+  const files = JSON.parse(retainedFiles.get("/runner/measurement-artifacts/editor-files.json") ?? "null") as {
+    files: Array<{ path: string; sha256: string }>
+  }
+  expect(files.files).toContainEqual({
+    path: "cursor-" + run.id + "/User/settings.json",
+    sha256: createHash("sha256").update(JSON.stringify(retained)).digest("hex"),
+  })
+  expect(closed).toEqual([window])
+  expect(events.at(-1)).toBe("close")
+})
+
+// Selected hosted collection must use one matrix-data owner and omit empty work before expansion.
+// Existing step-condition fixtures neither read dispatch defaults nor check the job-level input wiring.
+test.each(["macos", "windows"])("%s workflow keeps the full matrix in its dispatch default", (os) => {
+  const workflow = parse(readFileSync(join(root, `.github/workflows/${os}-measurement.yml`), "utf8"))
+  const inputs = workflow.on.workflow_dispatch.inputs
+  const job = workflow.jobs[`measure-${os}`]
+  expect(inputs.context_matrix).toMatchObject({ type: "string", required: false })
+  expect(inputs.probe_ids).toMatchObject({ type: "string", required: false, default: "null" })
+  const matrix = JSON.parse(inputs.context_matrix.default) as { include: Array<{ id: string; bundle?: string }> }
+  expect(Object.keys(matrix)).toEqual(["include"])
+  if (os === "windows") {
+    expect(matrix.include).toEqual([
+      { id: "windows-terminal" },
+      { id: "alacritty" },
+      { id: "wezterm" },
+      { id: "conhost" },
+      { id: "mintty" },
+    ])
+  } else {
+    // The two owned apps must never also dispatch a hosted window.
+    expect(matrix.include).toHaveLength(7)
+    expect(matrix.include.map((row: { id: string }) => row.id)).not.toContain("terminal-app")
+    expect(matrix.include.map((row: { id: string }) => row.id)).not.toContain("iterm2")
+    expect(matrix.include.every((row: { id: string; bundle?: string }) => row.id && row.bundle)).toBe(true)
+    expect(inputs.cohort).toMatchObject({ type: "boolean", required: false, default: false })
+    expect(workflow.concurrency).toEqual({
+      group:
+        "${{ github.workflow }}-${{ github.ref }}${{ inputs.cohort && format('-cohort-{0}', github.run_id) || '' }}",
+      "cancel-in-progress": true,
+    })
+  }
+  expect(job.strategy.matrix).toBe("${{ fromJSON(inputs.context_matrix) }}")
+  expect(job.if).toBe(
+    "${{ toJSON(fromJSON(inputs.context_matrix).include) != '[]' && toJSON(fromJSON(inputs.probe_ids)) != '[]' }}",
+  )
+  expect(job.env.PROBE_IDS).toBe("${{ inputs.probe_ids }}")
+})
+
+// The native Windows child is PowerShell. Execute its actual bash producer, then inspect the
+// generated child; Linux does not prove PowerShell execution or hosted scheduler behavior.
+test.each(["null", '["cursor-position","device-attributes"]'])(
+  "Windows collector producer carries probe input %s through native argv and preserves run IDs",
+  (probeIds) => {
+    const workflow = parse(readFileSync(join(root, ".github/workflows/windows-measurement.yml"), "utf8"))
+    const collect = workflow.jobs["measure-windows"].steps.find((step: { id?: string }) => step.id === "collect")
+      .run as string
+    const producer = collect.match(/(?:PROBE_IDS_ARGS=""\n[\s\S]*?)?cat > "\$COMMAND_PATH" <<PS1\n[\s\S]*?\nPS1\n/)
+    expect(producer, "production Windows command producer exists").not.toBeNull()
+    const directory = mkdtempSync(join(tmpdir(), "hosted-windows-entry-"))
+    const command = join(directory, "collect.ps1")
+    try {
+      const generated = spawnSync("/bin/bash", ["-c", producer![0]], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          COMMAND_PATH: command,
+          APP_DIR: "/stub/app",
+          BUN_DIR: "/stub/bin",
+          NODE_DIR: "/stub/node",
+          COLLECTOR_BUN: "/stub/bun",
+          COLLECTOR: "/stub/terminfo.mjs",
+          WIN_OUT: "/stub/out",
+          WIN_EXECUTABLE: "/stub/app/terminal.exe",
+          CAPTURE_RUN_ID: "b".repeat(32),
+          PROBE_IDS: probeIds,
+        },
+      })
+      expect(generated.status, generated.stderr).toBe(0)
+      const child = readFileSync(command, "utf8")
+      expect(child).not.toContain("$env:TERMINFO_PROBE_IDS")
+      const probeArgs = probeIds === "null" ? "" : ` --probe-ids '${probeIds.replaceAll('"', '\\\"')}'`
+      expect(child).toContain(`$env:TERMINFO_CAPTURE_RUN_ID = "${"b".repeat(32)}"`)
+      expect(child).toContain("$env:TERMINFO_RUN_ID = $receipt.runId")
+      expect(child).toContain("$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'")
+      expect(child).toContain(
+        `& "/stub/bun" "/stub/terminfo.mjs" test --output "/stub/out\\run.json"${probeArgs} 2> "/stub/out\\collector.log"`,
+      )
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  },
+)
+
+// serve.ts passes `process.env.TERMINFO_RUN_ID ?? ""` into createOwnedTerminal, which rejects anything
+// that is not 32 lowercase hex; the run id exists only after the receipt is emitted, so the workflow must
+// read it inside the launched command — after the collector-ready wait and before the collector call.
+test("hosted measurement workflows export the launch run id inside the collector command", () => {
+  const macos = readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")
+  const readyAt = macos.indexOf("collector-ready")
+  const exportAt = macos.indexOf("export TERMINFO_RUN_ID")
+  const collectorAt = macos.indexOf('"$COLLECTOR" test')
+  expect(readyAt, "macOS workflow waits for the receipt").toBeGreaterThan(-1)
+  expect(exportAt, "macOS workflow exports TERMINFO_RUN_ID").toBeGreaterThan(readyAt)
+  expect(collectorAt, "macOS workflow invokes the collector").toBeGreaterThan(exportAt)
+
+  const windows = readFileSync(join(root, ".github/workflows/windows-measurement.yml"), "utf8")
+  const winReadyAt = windows.indexOf("collector-ready")
+  const winExportAt = windows.indexOf("\\$env:TERMINFO_RUN_ID = ")
+  const winCollectorAt = windows.indexOf('& "$COLLECTOR_BUN" "$COLLECTOR" test')
+  expect(winReadyAt, "Windows workflow waits for the receipt").toBeGreaterThan(-1)
+  expect(winExportAt, "Windows workflow sets TERMINFO_RUN_ID").toBeGreaterThan(winReadyAt)
+  expect(winCollectorAt, "Windows workflow invokes the collector").toBeGreaterThan(winExportAt)
+})
+
+// 30624: the iTerm2 failure branch greps collector.log for the two-window census refusal and names the
+// count on stderr. The producer's wording changed (e9485c2fb) and the grep went stale silently, so the
+// pattern is read out of the workflow and matched against the message selectDarwinWindow actually throws.
+test("macOS workflow's two-window diagnostic grep matches the census refusal the capture throws", () => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const collect = workflow.jobs["measure-macos"].steps.find((step: { id?: string }) => step.id === "collect")
+    .run as string
+  const grep = /grep -q '([^']+)' "\$OUT\/collector\.log"/.exec(collect)
+  if (!grep) throw new Error("the iTerm2 failure branch no longer greps collector.log for the window census")
+  const [, source] = grep
+  if (source === undefined) throw new Error("the collector.log grep carries no pattern")
+  // Plain grep reads a basic regular expression; only literal text and `.*` mean the same thing in
+  // JavaScript, so the translation below is honest only while the pattern stays inside that alphabet.
+  expect(source, "the grep pattern uses only literal text and .*").toMatch(/^[A-Za-z0-9 ;.*]+$/)
+  const pattern = new RegExp(source)
+  const selectDarwinWindow = (rows: unknown, appPid: number) => censusDarwinWindows(rows, appPid).selected.window
+  const twin = (id: number) => ({
+    id,
+    ownerPid: 41,
+    layer: 0,
+    bounds: { x: 12, y: 31, width: 1000, height: 677 },
+    alpha: 1,
+    onscreen: true,
+  })
+  expect(() => selectDarwinWindow([twin(7), twin(8)], 41)).toThrow(pattern)
+  // The diagnostic names a count of two; the no-window refusal must not trip it.
+  expect(() => selectDarwinWindow([], 41)).toThrow(/found 0 candidates/)
+  expect(() => selectDarwinWindow([], 41)).not.toThrow(pattern)
+})
+
+// The generated-command subprocess above owns the stdout/stderr contract (27917 / 28533).
+// It replaces the literal-redirection regex, which misclassified stderr append as stdout output.
+
+// 30655 / 31400: Terminal, iTerm2, cmux and the two editors need their own Screen Recording grant.
+// Terminal's retained prompt disproves the inherited-image grant assumption. This executes eligibility
+// as well as the grant step; omitting Terminal used to pass. No other test runs the grant step: this
+// executes it with the macOS commands as fixtures, proving it grants the bundle's own identifier in
+// both TCC databases before launch and fails the job when a grant does not read back.
+// 30729: @cto later found the LaunchServices route is not this job's: Terminal is driven by osascript
+// the job runs itself, so the responsible process is the hosted agent and Terminal needs an
+// Automation row too (run 42479488706's consent dialog named "hosted-compute-agent"). The route-B note
+// that forbade every Apple-event row is history. 34601 moved that row into its own Automation step (tested
+// below), so the Screen Recording step now writes no Apple-event row for any app.
+test.each(["granted", "unreadable", "other-app"] as const)(
+  "Screen Recording grant step for self-responsible apps: %s",
+  (scenario) => {
+    const steps = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")).jobs[
+      "measure-macos"
+    ].steps as { name?: string; id?: string; if?: string; env: Record<string, string>; run: string }[]
+    const grant = steps.find((step) => step.name?.startsWith("Grant Screen Recording"))
+    if (!grant?.if) throw new Error("the macOS workflow has no Screen Recording grant condition")
+    expect(steps.indexOf(grant)).toBeLessThan(steps.findIndex((step) => step.id === "collect"))
+    for (const id of ["terminal-app", "iterm2", "cmux", "cursor", "com.microsoft.VSCode", "warp"]) {
+      expect(runInNewContext(grant.if, { matrix: { id } })).toBe(true)
+    }
+    const directory = mkdtempSync(join(tmpdir(), "screen-grant-"))
+    const bin = join(directory, "bin")
+    const journal = join(directory, "journal")
+    mkdirSync(bin)
+    const fixture = (name: string, body: string) =>
+      writeFileSync(join(bin, name), `#!/bin/bash\nprintf '%s\\0' ${name} "$@" >> ${shellQuote(journal)}\n${body}\n`, {
+        mode: 0o755,
+      })
+    try {
+      fixture("PlistBuddy", `case "$2" in *Identifier) echo com.example.term ;; *) echo Term ;; esac`)
+      fixture("codesign", `echo 'designated => identifier "com.example.term"'`)
+      fixture("csreq", `cat > /dev/null; printf 'csreq' > "$3"`)
+      fixture("xxd", `od -An -tx1 "$2" | tr -d ' '`)
+      fixture("sudo", `exec "$@"`)
+      fixture("sqlite3", `case "$2" in SELECT*) ${scenario === "unreadable" ? "true" : "echo 2"} ;; esac`)
+      fixture("defaults", "")
+      const appId = scenario === "other-app" ? "iterm2" : "terminal-app"
+      const run = spawnSync(
+        "/bin/bash",
+        ["-c", grant.run.replaceAll("/usr/libexec/PlistBuddy", join(bin, "PlistBuddy"))],
+        {
+          encoding: "utf8",
+          env: {
+            PATH: `${bin}:${process.env.PATH}`,
+            HOME: directory,
+            RUNNER_TEMP: directory,
+            // Only the workflow's declared app inputs reach this strict shell; fixture defaults
+            // previously supplied APP_ID even when the hosted step had never bound it.
+            ...Object.fromEntries(
+              Object.entries(grant.env).map(([key, expression]) => [
+                key,
+                runInNewContext(expression.replace(/^\$\{\{\s*|\s*\}\}$/g, ""), {
+                  matrix: { id: appId, bundle: "/Applications/Term.app" },
+                }),
+              ]),
+            ),
+          },
+        },
+      )
+      const calls = readFileSync(journal, "utf8").split("\0").join(" ")
+      expect(run.status, run.stderr).toBe(scenario === "unreadable" ? 1 : 0)
+      const system = "/Library/Application Support/com.apple.TCC/TCC.db"
+      const user = `${directory}/Library/Application Support/com.apple.TCC/TCC.db`
+      expect(calls).toContain(
+        `sudo sqlite3 ${system} INSERT OR REPLACE INTO access VALUES('kTCCServiceScreenCapture','com.example.term',0,2,4,1,X'${Buffer.from("csreq").toString("hex")}'`,
+      )
+      if (scenario === "unreadable") {
+        expect(run.stderr).toContain(`Screen Recording grant for com.example.term did not read back from ${system}`)
+        expect(calls).not.toContain(`sqlite3 ${user}`)
+      } else {
+        expect(calls).toContain(`sqlite3 ${user} INSERT OR REPLACE`)
+        expect(calls).toContain("defaults write")
+        expect(calls).toContain("/Applications/Term.app/Contents/MacOS/Term -date")
+        // The access table takes 17 values. A row with 16 is refused by sqlite and set -e kills the
+        // step, so the grant is never tried; this counts every inserted row against the Screen
+        // Recording row, which is the one proved to read back on the hosted image.
+        const inserts = [...calls.matchAll(/INSERT OR REPLACE INTO access VALUES\(([^)]*)\)/gu)].map(
+          (match) => (match[1] ?? "").split(",").length,
+        )
+        expect(inserts.length).toBeGreaterThan(0)
+        expect(new Set(inserts).size).toBe(1)
+        expect(inserts[0]).toBe(17)
+        expect(calls).not.toContain("kTCCServiceAppleEvents")
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  },
+)
+
+// 34601: the apps the job drives through Apple events (Terminal's own osascript; Ghostty's collector cwd read,
+// spawned from the job shell) need an Automation row for the hosted agent against the TARGET app's own bundle
+// id. Run 44146186014's Ghostty read timed out on the unanswered consent dialog because only Terminal had one.
+// This executes the step with the macOS commands as fixtures: it runs for exactly those two apps, before
+// collect, writes the 17-value row in both TCC databases, and fails the job when a row does not read back.
+test.each([
+  { app: "terminal-app", bundleId: "com.apple.Terminal", readsBack: true },
+  { app: "ghostty", bundleId: "com.mitchellh.ghostty", readsBack: true },
+  { app: "ghostty", bundleId: "com.mitchellh.ghostty", readsBack: false },
+])(
+  "Automation grant step for apps driven by Apple events: $app, reads back $readsBack",
+  ({ app, bundleId, readsBack }) => {
+    const steps = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")).jobs[
+      "measure-macos"
+    ].steps as { name?: string; id?: string; if?: string; env: Record<string, string>; run: string }[]
+    const grant = steps.find((step) => step.name?.startsWith("Grant Automation"))
+    if (!grant?.if) throw new Error("the macOS workflow has no Automation grant condition")
+    expect(steps.indexOf(grant)).toBeLessThan(steps.findIndex((step) => step.id === "collect"))
+    for (const id of ["terminal-app", "ghostty", "warp"]) {
+      expect(runInNewContext(grant.if, { matrix: { id } })).toBe(true)
+    }
+    for (const id of ["alacritty", "wezterm", "iterm2", "cmux", "cursor", "com.microsoft.VSCode"]) {
+      expect(runInNewContext(grant.if, { matrix: { id } })).toBe(false)
+    }
+    const directory = mkdtempSync(join(tmpdir(), "automation-grant-"))
+    const bin = join(directory, "bin")
+    const journal = join(directory, "journal")
+    mkdirSync(bin)
+    const fixture = (name: string, body: string) =>
+      writeFileSync(join(bin, name), `#!/bin/bash\nprintf '%s\\0' ${name} "$@" >> ${shellQuote(journal)}\n${body}\n`, {
+        mode: 0o755,
+      })
+    try {
+      fixture("PlistBuddy", `echo ${bundleId}`)
+      fixture("codesign", `echo 'designated => identifier "${bundleId}"'`)
+      fixture("csreq", `cat > /dev/null; printf 'csreq' > "$3"`)
+      fixture("xxd", `od -An -tx1 "$2" | tr -d ' '`)
+      fixture("sudo", `exec "$@"`)
+      fixture("sqlite3", `case "$2" in SELECT*) ${readsBack ? "echo 2" : "true"} ;; esac`)
+      const run = spawnSync(
+        "/bin/bash",
+        ["-c", grant.run.replaceAll("/usr/libexec/PlistBuddy", join(bin, "PlistBuddy"))],
+        {
+          encoding: "utf8",
+          env: {
+            PATH: `${bin}:${process.env.PATH}`,
+            HOME: directory,
+            RUNNER_TEMP: directory,
+            ...Object.fromEntries(
+              Object.entries(grant.env).map(([key, expression]) => [
+                key,
+                runInNewContext(expression.replace(/^\$\{\{\s*|\s*\}\}$/g, ""), {
+                  matrix: { id: app, bundle: "/Applications/Term.app" },
+                }),
+              ]),
+            ),
+          },
+        },
+      )
+      const calls = readFileSync(journal, "utf8").split("\0").join(" ")
+      const system = "/Library/Application Support/com.apple.TCC/TCC.db"
+      const user = `${directory}/Library/Application Support/com.apple.TCC/TCC.db`
+      const events = `'kTCCServiceAppleEvents','/opt/hca/hosted-compute-agent',1,2,4,1,NULL,NULL,0,'${bundleId}',X'${Buffer.from("csreq").toString("hex")}'`
+      expect(calls).toContain(`sudo sqlite3 ${system} INSERT OR REPLACE INTO access VALUES(${events}`)
+      const inserts = [...calls.matchAll(/INSERT OR REPLACE INTO access VALUES\(([^)]*)\)/gu)].map(
+        (match) => (match[1] ?? "").split(",").length,
+      )
+      expect(new Set(inserts)).toEqual(new Set([17]))
+      expect(calls).not.toContain("kTCCServiceScreenCapture")
+      if (readsBack) {
+        expect(run.status, run.stderr).toBe(0)
+        expect(calls).toContain(`sqlite3 ${user} INSERT OR REPLACE INTO access VALUES(${events}`)
+      } else {
+        expect(run.status).toBe(1)
+        expect(run.stderr).toContain(
+          `Automation grant for /opt/hca/hosted-compute-agent to ${bundleId} did not read back from ${system}`,
+        )
+        expect(calls).not.toContain(`sqlite3 ${user}`)
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  },
+)
+
+// 34562 (@chief 4e807612): the hosted macOS Ghostty run recorded intendedSubject {kind:"term"} with no id or
+// version, so no reviewed Ghostty 1.4.0 declaration could ever bind to it. The collect step's own export block
+// must name the app and its bundle version, and refuse an empty version loudly.
+// 34606: WezTerm.app's plist says 0.1.0, so its version is the bundled CLI's own `wezterm --version`; without
+// TERMINFO_TARGET_ID and that version the Darwin cwd reader refuses and osc633-p is never decided.
+test.each([
+  { app: "ghostty", plist: "1.4.0", cli: undefined, exit: 0, id: "ghostty", version: "1.4.0", error: "" },
+  // 34570: the hosted iTerm2 prompt reader binds to TERMINFO_TARGET_VERSION 3.6.11 (run 44133870892 refused without it).
+  { app: "iterm2", plist: "3.6.11", cli: undefined, exit: 0, id: "iterm2", version: "3.6.11", error: "" },
+  // 34870: the hosted Terminal.app cwd reader binds to TERMINFO_TARGET_VERSION 2.15 (run 44385516596 refused without it).
+  { app: "terminal-app", plist: "2.15", cli: undefined, exit: 0, id: "terminal-app", version: "2.15", error: "" },
+  {
+    app: "terminal-app",
+    plist: "",
+    cli: undefined,
+    exit: 1,
+    id: undefined,
+    version: undefined,
+    error: "terminal-app bundle version is empty",
+  },
+  // 34666: runs 44138709249 and 44161536804 recorded the editors' intendedSubject with a version and no id, so a
+  // reviewed declaration could bind no app. The hosted Darwin receipt still selects the reader; this names the subject.
+  { app: "cursor", plist: "3.25.9", cli: undefined, exit: 0, id: "cursor", version: "3.25.9", error: "" },
+  {
+    app: "com.microsoft.VSCode",
+    plist: "1.142.0",
+    cli: undefined,
+    exit: 0,
+    id: "com.microsoft.VSCode",
+    version: "1.142.0",
+    error: "",
+  },
+  // 34672: nothing was exported for Warp, so its hosted record carried intendedSubject {kind:"term"} and no
+  // declaration could bind. Warp.app's plist says 0.2026.10.14.08.27.01 while the measured release is the channel
+  // string the DMG download uses, so the export names the channel version and refuses an empty one loudly.
+  {
+    app: "warp",
+    plist: "0.2026.10.14.08.27.01",
+    cli: undefined,
+    exit: 0,
+    id: "warp",
+    version: "v0.2026.11.18.08.17.stable_05",
+    error: "",
+  },
+  {
+    app: "warp",
+    plist: "0.2026.10.14.08.27.01",
+    cli: undefined,
+    exit: 1,
+    id: undefined,
+    version: undefined,
+    error: "Warp channel version is empty",
+    warpVersion: "",
+  },
+  // cmux's id is out of 34666's scope, named there: version only until the declaration that touches it.
+  { app: "cmux", plist: "0.65.2", cli: undefined, exit: 0, id: "", version: "0.65.2", error: "" },
+  {
+    app: "cursor",
+    plist: "",
+    cli: undefined,
+    exit: 1,
+    id: undefined,
+    version: undefined,
+    error: "cursor bundle version is empty",
+  },
+  {
+    app: "iterm2",
+    plist: "",
+    cli: undefined,
+    exit: 1,
+    id: undefined,
+    version: undefined,
+    error: "iterm2 bundle version is empty",
+  },
+  {
+    app: "ghostty",
+    plist: "",
+    cli: undefined,
+    exit: 1,
+    id: undefined,
+    version: undefined,
+    error: "ghostty bundle version is empty",
+  },
+  {
+    app: "wezterm",
+    plist: "0.1.0",
+    cli: { out: "wezterm 20240203-110809-5046fc22", status: 0 },
+    exit: 0,
+    id: "wezterm",
+    version: "20240203-110809-5046fc22",
+    error: "",
+  },
+  {
+    app: "wezterm",
+    plist: "0.1.0",
+    cli: { out: "wezterm", status: 0 },
+    exit: 1,
+    id: undefined,
+    version: undefined,
+    error: "WezTerm binary --version has an unexpected shape",
+  },
+  {
+    app: "wezterm",
+    plist: "0.1.0",
+    cli: { out: "", status: 3 },
+    exit: 1,
+    id: undefined,
+    version: undefined,
+    error: "WezTerm binary --version failed (3)",
+  },
+])("hosted macOS $app export names the subject from bundle version '$plist' and CLI $cli.out", (row) => {
+  const { app, plist, cli, exit, id, version, error } = row
+  const warpVersion = "warpVersion" in row ? row.warpVersion : undefined
+  const workflow = parse(readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8"))
+  const collect = workflow.jobs["measure-macos"].steps.find((step: { id?: string }) => step.id === "collect").run
+  const block = collect.match(/TARGET_VERSION_EXPORT=""\n[\s\S]*?\nfi\n/u)?.[0]
+  if (!block) throw new Error("The collect step's target export block is absent")
+  const directory = mkdtempSync(join(tmpdir(), "macos-target-export-"))
+  try {
+    const plistBuddy = join(directory, "PlistBuddy")
+    writeFileSync(plistBuddy, `#!/bin/bash\nprintf '%s' ${JSON.stringify(plist)}\n`, { mode: 0o755 })
+    const bundle = join(directory, `${app}.app`)
+    if (cli) {
+      mkdirSync(join(bundle, "Contents/MacOS"), { recursive: true })
+      writeFileSync(
+        join(bundle, "Contents/MacOS", app),
+        `#!/bin/bash\ntest "$1" = --version || exit 9\nprintf '%s\\n' ${JSON.stringify(cli.out)}\nexit ${cli.status}\n`,
+        { mode: 0o755 },
+      )
+    }
+    const script = `set -euo pipefail\n${block.replaceAll("/usr/libexec/PlistBuddy", plistBuddy)}\neval "$TARGET_VERSION_EXPORT"\nprintf '%s\\n%s\\n' "\${TERMINFO_TARGET_ID:-}" "\${TERMINFO_TARGET_VERSION:-}"\n`
+    const result = spawnSync("/bin/bash", ["-c", script], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        APP_ID: app,
+        APP_BUNDLE: bundle,
+        WARP_STABLE_VERSION: warpVersion ?? "v0.2026.11.18.08.17.stable_05",
+      },
+    })
+    expect(result.status, result.stderr).toBe(exit)
+    if (exit === 0) {
+      expect(result.stdout.split("\n").slice(-3, -1)).toEqual([id, version])
+    } else {
+      expect(result.stderr).toContain(error)
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// 32555 (@cto c8b7704b): the direct-binary arms launch under one helper that names this job's receipt run id as
+// the TERM_FEATURES clean-launch marker, strips TERM_FEATURES and refuses a reused app process. Terminal.app keeps
+// its named PROBE TODO; iTerm2 and cmux (`open -a`) carry the marker as `open --env` (#38933, @cto c743635d).
+// The helper is read out of the workflow and run with stubbed node and pgrep.
+test("the direct-binary arms launch under the TERM_FEATURES marker helper, which refuses a missing id or a reused app", () => {
+  const macos = readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")
+  const helper = /^ {10}term_features_launch_env\(\) \{\n[\s\S]*?\n {10}\}\n/mu.exec(macos)?.[0]
+  expect(helper, "one helper in the launch step").toBeDefined()
+  expect(macos.match(/term_features_launch_env\(\) \{/gu)).toHaveLength(1)
+  const arms = new Map<string, string>()
+  const collect = (parse(macos).jobs["measure-macos"].steps as { id?: string; run?: string }[]).find(
+    (step) => step.id === "collect",
+  )!.run!
+  for (const m of collect.matchAll(/^ {2}([a-z0-9.|-]+)\)\n([\s\S]*?)\n {4};;$/gmu)) arms.set(m[1]!, m[2]!)
+  for (const app of ["ghostty", "wezterm", "alacritty", "warp"]) {
+    expect(arms.get(app), `${app} arm`).toMatch(
+      /term_features_launch_env \|\| exit 1\n.*"\$\{TERM_FEATURES_LAUNCH_ENV\[@\]\}"/u,
+    )
+  }
+  // Alacritty joined after the first proof run (@dev/8 de116252): an arm that starts "${APP_ARGV[@]}" itself, at
+  // the start of a command, starts it without the marker.
+  for (const [app, arm] of arms) {
+    expect(arm, `${app} arm starts its app binary without the marker`).not.toMatch(
+      /^\s*(?:nohup )?"\$\{APP_ARGV\[@\]\}"/mu,
+    )
+  }
+  expect(arms.get("terminal-app"), "terminal-app arm").not.toContain("term_features_launch_env")
+  for (const app of ["iterm2", "cmux"]) {
+    expect(arms.get(app), `${app} arm`).toContain("term_features_launch_env")
+  }
+  // iTerm2's launcher: pgrep immediately before its one open, which carries both variables; no plain open.
+  const iterm = macos.split("<<'ITERM_STARTUP'\n")[1]!.split("\n          ITERM_STARTUP")[0]!
+  const opens = iterm.match(/run\('open', '\/usr\/bin\/open', \[[^\]]*\]/gu) ?? []
+  expect(opens).toEqual(["run('open', '/usr/bin/open', ['-a', bundle, ...marker, '--args', command]"])
+  expect(iterm).toContain(
+    "const marker = ['--env', `TERMINFO_TERM_FEATURES_LAUNCH=${runId}`, '--env', `TERMINFO_RUN_ID=${runId}`];",
+  )
+  const beforeOpen = iterm.slice(0, iterm.indexOf("run('open'")).trim().split("\n").slice(-5).join("\n")
+  expect(beforeOpen).toContain("run('pgrep before open', '/usr/bin/pgrep', ['-x', 'iTerm2'])")
+
+  const dir = mkdtempSync(join(tmpdir(), "tf-marker-"))
+  try {
+    const bin = join(dir, "bin")
+    mkdirSync(bin)
+    writeFileSync(
+      join(bin, "node"),
+      '#!/bin/bash\n[ "$3" = run-id ] && [ "$4" = /out/job-start.json ] || exit 2\n[ -n "$NODE_FAIL" ] && exit 1\necho 0123456789abcdef0123456789abcdef\n',
+      { mode: 0o755 },
+    )
+    writeFileSync(
+      join(bin, "pgrep"),
+      '#!/bin/bash\n[ "$3" = "^/Applications/Ghostty.app/Contents/MacOS/" ] || exit 2\n[ -n "$RUNNING" ]\n',
+      {
+        mode: 0o755,
+      },
+    )
+    const script = `${helper}\nterm_features_launch_env || exit 7\nprintf '%s\\n' "\${TERM_FEATURES_LAUNCH_ENV[@]}"`
+    const run = (env: Record<string, string>) =>
+      spawnSync("/bin/bash", ["-c", script], {
+        encoding: "utf8",
+        env: {
+          PATH: `${bin}:/usr/bin:/bin`,
+          APPARATUS: "/apparatus",
+          OUT: "/out",
+          APP_BUNDLE: "/Applications/Ghostty.app",
+          ...env,
+        },
+      })
+    const ok = run({})
+    expect(ok.status, ok.stderr).toBe(0)
+    expect(ok.stdout.trim().split("\n")).toEqual([
+      "env",
+      "-u",
+      "TERM_FEATURES",
+      // #38699: an inherited OSC 7577 token would read as the terminal's own export.
+      "-u",
+      "OSC7577_TOKEN",
+      "TERMINFO_TERM_FEATURES_LAUNCH=0123456789abcdef0123456789abcdef",
+      "TERMINFO_RUN_ID=0123456789abcdef0123456789abcdef",
+    ])
+    const noId = run({ NODE_FAIL: "1" })
+    expect(noId.status).toBe(7)
+    expect(noId.stderr).toMatch(/no receipt run id from \/out\/job-start\.json; launch refused/u)
+    const reused = run({ RUNNING: "1" })
+    expect(reused.status).toBe(7)
+    expect(reused.stderr).toMatch(/already running; a reused process cannot carry this run's marker; launch refused/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// 30723 (@cto 505d8c89, 43d2e5ed): hosted Windows input is on by default since its keys-only route qualified (run
+// 46158937517), and only the windows-terminal row gets it; the input stays as the off switch. serve.ts installs SendInput
+// only when TERMINFO_WINDOWS_INPUT is exactly "1", so a switched-off dispatch, or an alacritty/wezterm row, writes "0".
+test.each([
+  { input: "false", app: "windows-terminal", expected: "0" },
+  { input: "true", app: "windows-terminal", expected: "1" },
+  { input: "true", app: "alacritty", expected: "0" },
+  { input: "true", app: "wezterm", expected: "0" },
+])("Windows input opt-in $input on $app writes TERMINFO_WINDOWS_INPUT=$expected", ({ input, app, expected }) => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/windows-measurement.yml"), "utf8"))
+  const declared = workflow.on.workflow_dispatch.inputs.windows_input
+  expect(declared, "windows_input is a dispatch input").toBeDefined()
+  expect(declared.type).toBe("boolean")
+  expect(declared.default).toBe(true)
+  const step = workflow.jobs["measure-windows"].steps.find((s: { id?: string }) => s.id === "collect")
+  expect(step.env.WINDOWS_INPUT).toBe("${{ inputs.windows_input }}")
+  const collect = step.run as string
+  const select = collect.match(/WINDOWS_INPUT_FLAG=0\n[^\n]*\n/)
+  expect(select, "the collect step selects the Windows input flag").not.toBeNull()
+  const run = spawnSync("bash", ["-c", `set -euo pipefail\n${select![0]}printf %s "$WINDOWS_INPUT_FLAG"`], {
+    env: { PATH: process.env.PATH ?? "", WINDOWS_INPUT: input, APP_ID: app },
+    encoding: "utf8",
+  })
+  expect(run.stderr).toBe("")
+  expect(run.stdout).toBe(expected)
+  expect(collect).toContain('\\$env:TERMINFO_WINDOWS_INPUT = "$WINDOWS_INPUT_FLAG"')
+})

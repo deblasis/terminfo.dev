@@ -1,0 +1,251 @@
+/**
+ * @failure An untyped or extra-field Terminal.app assertion reaches the owned-output grant.
+ * @level l1
+ * @consumer Authenticated admin /probe owner assertion parser.
+ * @testonly none
+ */
+import { expect, test } from "vitest"
+import { ALACRITTY_0_17_VIEWPORT_ROUTE, LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE } from "@terminfo/probe-defs"
+import {
+  createOwnedTerminal,
+  gatedPrivateWrite,
+  linuxViewportKeys,
+  parseProcessOwnerAssertion,
+  parseTerminalAppOwner,
+} from "./owned-terminal.ts"
+import { withRunSignal } from "./tty.ts"
+
+const valid = {
+  asserter: "terminfo-admin",
+  launchRunId: "a".repeat(32),
+  workerPid: 123,
+  windowId: 791,
+  tabTty: "/dev/ttys004",
+  intendedVersion: "2.15",
+}
+
+// 34959: on the hosted cmux route the osc633-p private write is the one writer that reached the owned pane
+// without consulting the run's abort edge. It now composes with the same gated writer as the public one, so a
+// run whose client has left must refuse BEFORE anything reaches the stream, and the ownership check must still
+// run on both sides.
+test("34959 the cmux private writer refuses past the abort edge and never records the private URI", async () => {
+  const writes: string[] = []
+  const out = {
+    write(chunk: unknown) {
+      writes.push(String(chunk))
+      return true
+    },
+  } as unknown as NodeJS.WriteStream
+  const controller = new AbortController()
+  let checks = 0
+  const privateWrite = gatedPrivateWrite(async () => {
+    checks += 1
+  }, out)
+  const privateUri = "\x1b[6;1H\x1b]7;file:///Users/private-person/secret-project\x07marker"
+
+  // Before the edge the private write reaches the stream (the row needs it to measure the App).
+  await withRunSignal(controller.signal, () => privateWrite(privateUri))
+  expect(writes.join("")).toContain("secret-project")
+
+  // Past the edge it is refused before a byte lands, and the ownership check still ran once.
+  writes.length = 0
+  checks = 0
+  controller.abort()
+  await expect(withRunSignal(controller.signal, () => privateWrite(privateUri))).rejects.toMatchObject({
+    name: "AbortError",
+  })
+  expect(writes).toEqual([])
+  expect(checks).toBe(1)
+})
+
+test("Terminal.app owner assertion has one strict authenticated-request shape", () => {
+  expect(parseTerminalAppOwner(valid)).toEqual(valid)
+  for (const assertion of [
+    null,
+    { ...valid, asserter: "other" },
+    { ...valid, launchRunId: "bad" },
+    { ...valid, workerPid: 0 },
+    { ...valid, windowId: 0 },
+    { ...valid, tabTty: "/dev/tty" },
+    { ...valid, intendedVersion: "" },
+    { ...valid, extra: true },
+  ]) {
+    expect(() => parseTerminalAppOwner(assertion)).toThrow(/Terminal.app owner assertion/)
+  }
+})
+
+test("the owned-terminal grant refuses two owner claims", async () => {
+  const run = "c".repeat(32)
+  await expect(
+    createOwnedTerminal({
+      captureRunId: run,
+      out: process.stdout,
+      expectedLaunchRunId: run,
+      terminalApp: { ...valid, asserter: "terminfo-admin", launchRunId: run, workerPid: process.pid },
+      process: {
+        asserter: "terminfo-admin",
+        launchRunId: run,
+        workerPid: process.pid,
+        provider: "cli-process",
+        ownerPid: 4242,
+        executablePath: "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+        basis: { kind: "marker", marker: { flag: "--owned-mac-run", value: run } },
+        tty: "/dev/ttys004",
+        intendedVersion: "1.2.3",
+      },
+    }),
+  ).rejects.toThrow(/exactly one platform receipt/)
+})
+
+// #35161 (@cto 58097869): the cmux claim is the sole-instance basis and nothing else. It never takes the marker
+// basis (its GUI argv carries none) or iTerm2's window id, and sole-instance stays refused on the marker providers.
+test("the process owner claim accepts cmux on the sole-instance basis only", () => {
+  const cmux = {
+    asserter: "terminfo-admin",
+    launchRunId: "d".repeat(32),
+    workerPid: 123,
+    provider: "cmux",
+    ownerPid: 4242,
+    executablePath: "/Applications/cmux.app/Contents/MacOS/cmux",
+    basis: { kind: "sole-instance", preflightAbsent: true },
+    tty: "/dev/ttys004",
+    intendedVersion: "0.61.0",
+  }
+  expect(parseProcessOwnerAssertion(cmux)).toEqual(cmux)
+  for (const assertion of [
+    { ...cmux, basis: { kind: "marker", marker: { flag: "--fixture-owner", value: "d".repeat(32) } } },
+    { ...cmux, basis: { kind: "sole-instance", preflightAbsent: false } },
+    { ...cmux, windowId: 41 },
+    { ...cmux, provider: "kitty" },
+    { ...cmux, provider: "cli-process" },
+  ]) {
+    expect(() => parseProcessOwnerAssertion(assertion)).toThrow("Invalid process owner assertion")
+  }
+})
+
+// #41973 (@cto e2a3d54f): Rex's claim is two facts. The pty owner is Rex Server on the run-named session basis, and
+// windowOwnerPid, required there and refused everywhere else, is Rex.app. A session basis never fits another provider.
+test("the process owner claim accepts Rex as Rex Server's session plus Rex.app's window pid, and nothing looser", () => {
+  const rex = {
+    asserter: "terminfo-admin",
+    launchRunId: "d".repeat(32),
+    workerPid: 123,
+    provider: "rex",
+    ownerPid: 68127,
+    executablePath:
+      "/Users/codi/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+    basis: { kind: "session", name: `terminfo-rex-${"d".repeat(32)}` },
+    tty: "/dev/ttys004",
+    windowOwnerPid: 57115,
+    intendedVersion: "1.0.0",
+  }
+  expect(parseProcessOwnerAssertion(rex)).toEqual(rex)
+  const { windowOwnerPid: _windowOwnerPid, ...noWindow } = rex
+  for (const assertion of [
+    noWindow,
+    { ...rex, windowOwnerPid: 68127 },
+    { ...rex, windowOwnerPid: 0 },
+    { ...rex, executablePath: "/Applications/Rex.app/Contents/MacOS/Rex" },
+    { ...rex, basis: { kind: "sole-instance", preflightAbsent: true } },
+    { ...rex, basis: { kind: "session", name: "terminfo rex" } },
+    { ...rex, windowId: 41 },
+    { ...rex, provider: "cmux" },
+    { ...rex, provider: "cmux", windowOwnerPid: undefined },
+  ]) {
+    expect(() => parseProcessOwnerAssertion(assertion), JSON.stringify(assertion)).toThrow(
+      "Invalid process owner assertion",
+    )
+  }
+})
+
+// @failure The Linux viewport route is claimed for any xterm run, or for an unreviewed build, or while a multiplexer
+//   sits between the run and the app: the held rows would then press keys whose bindings nobody measured - xterm
+//   binds shift+Home/End to nothing but a short jump unless the container launch declares the two scroll steps
+//   (#34632).
+// @level l1
+// @consumer The owned Linux owner record that serve.ts reads before handing the viewport route to the held rows.
+test("the Linux viewport route applies only to this run's own container launch of xterm 411 with no multiplexer", () => {
+  const run = "b".repeat(32)
+  const qualified = {
+    appId: "xterm",
+    platform: "linux",
+    targetVersion: "411",
+    runId: run,
+    expectedLaunchRunId: run,
+    multiplexed: false,
+  }
+  for (const measured of ["411", "412"]) {
+    expect(linuxViewportKeys({ ...qualified, targetVersion: measured })?.viewportKeys.keys, measured).toEqual({
+      pageUp: "shift+Prior",
+      pageDown: "shift+Next",
+      top: "shift+Home",
+      bottom: "shift+End",
+    })
+  }
+  expect(linuxViewportKeys(qualified)?.viewportKeys.route).toContain("container launch viewport keys")
+  for (const [change, value] of [
+    ["appId", "ghostty"],
+    ["appId", "kitty"],
+    ["appId", undefined],
+    ["platform", "darwin"],
+    ["targetVersion", "413"],
+    ["targetVersion", "410"],
+    ["targetVersion", undefined],
+    ["runId", "c".repeat(32)],
+    ["runId", undefined],
+    ["multiplexed", true],
+  ] as const) {
+    expect(linuxViewportKeys({ ...qualified, [change]: value }), `${change}=${String(value)}`).toBeUndefined()
+  }
+  expect(linuxViewportKeys({ ...qualified, runId: "", expectedLaunchRunId: "" }), "empty launch id").toBeUndefined()
+})
+
+test("Linux Alacritty 0.17.0 gets its own XTEST route only on its own unmultiplexed launch (34278, @cto a6ed9b08)", () => {
+  const run = "d".repeat(32)
+  const qualified = {
+    appId: "alacritty",
+    platform: "linux",
+    targetVersion: "0.17.0",
+    runId: run,
+    expectedLaunchRunId: run,
+    multiplexed: false,
+  }
+  expect(linuxViewportKeys(qualified)?.viewportKeys).toEqual({
+    route: LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
+    keys: { pageUp: "shift+Page_Up", pageDown: "shift+Page_Down", top: "shift+Home", bottom: "shift+End" },
+  })
+  // Not the hosted macOS route: shared key names do not qualify Linux delivery.
+  expect(linuxViewportKeys(qualified)?.viewportKeys.route).not.toBe(ALACRITTY_0_17_VIEWPORT_ROUTE)
+  for (const [change, value] of [
+    ["targetVersion", "0.16.0"],
+    ["targetVersion", "0.17.1"],
+    ["targetVersion", undefined],
+    ["platform", "darwin"],
+    ["runId", "e".repeat(32)],
+    ["multiplexed", true],
+  ] as const) {
+    expect(linuxViewportKeys({ ...qualified, [change]: value }), `${change}=${String(value)}`).toBeUndefined()
+  }
+})
+
+// @failure Linux Ghostty 1.4.0 gets the default-binding XTEST route back: its key presses leave the overlay scrollbar
+//   in the bottom-right corner, the next calibration renewal refuses the grid, and the whole run dies with no
+//   cells (#37276; runs 2026-11-21T00-21-49Z and 00-34-20Z).
+// @level l1
+// @consumer The Linux owner record that createOwnedTerminal hands the held-viewport reader.
+test("Linux Ghostty 1.4.0 has no viewport route until its calibration renewal survives the keys (#37276)", () => {
+  const run = "f".repeat(32)
+  const qualified = {
+    appId: "ghostty",
+    platform: "linux",
+    targetVersion: "1.4.0",
+    runId: run,
+    expectedLaunchRunId: run,
+    multiplexed: false,
+  }
+  expect(linuxViewportKeys(qualified)).toBeUndefined()
+  // The routes this removal must not take with it: Linux Alacritty 0.17.0 on the same qualified launch.
+  expect(linuxViewportKeys({ ...qualified, appId: "alacritty", targetVersion: "0.17.0" })?.viewportKeys.route).toBe(
+    LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
+  )
+})

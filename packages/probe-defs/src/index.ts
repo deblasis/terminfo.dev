@@ -1,0 +1,412 @@
+export { evidenceRuntimeIdentity } from "./runtime-identity.ts"
+export { SOURCE_CLOCK_MISSING, SOURCE_RANDOM_MISSING, sourceNow, sourceRandomUUID } from "./source-clock.ts"
+export { sourceAnswerKey, parseSourceAnswerKey } from "./source-answers.ts"
+export {
+  ALACRITTY_0_17_VIEWPORT_ROUTE,
+  GHOSTTY_1_4_VIEWPORT_ROUTE,
+  LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
+  LINUX_GHOSTTY_1_4_VIEWPORT_ROUTE,
+  XTERM_411_VIEWPORT_ROUTE,
+} from "./held-viewport-rows.ts"
+export {
+  CAPTURE_BINDING_FORMAT,
+  CAPTURE_BINDING_SUFFIX,
+  CAPTURE_BINDING_VERSION,
+  CaptureBindingMalformed,
+  captureBinding,
+  parseCaptureBinding,
+  type CaptureBinding,
+} from "./capture-binding.ts"
+export type { SourceAnswerSubject } from "./source-answers.ts"
+export type {
+  HostInputName,
+  HostRecipeName,
+  HostRecipeExpectation,
+  CallbackHostRecipeCause,
+  RetainedHostRecipeCause,
+  ProbeDefinition,
+  ProbeCallbackResult,
+  PixelCellCrop,
+  MeasuredProbeCallbackResult,
+  ExecutionOnlyProbeCallbackResult,
+  ProbeSourceKind,
+  NoSemanticObservable,
+  LibMouseEvent,
+  LibKeyEvent,
+  LibProbeSource,
+  ModeState,
+  TermProbeSource,
+  TerminalScrollbackReading,
+  TerminalScrollbackReset,
+  TermFeaturesReading,
+  ProgramResumeTokenReading,
+  AppSemanticReading,
+  RenderedWidthResult,
+  TerminalQueryOutcome,
+  ClipboardFixture,
+  PasteRoute,
+  InputFixture,
+  Utf8Decoding,
+  Utf8DecodingReading,
+  CaptureCells,
+  CapturePixelGeometry,
+  CaptureRectangle,
+  CaptureRenderingAxes,
+  CaptureRequest,
+  AlternateScreenMode,
+  CaptureScreenMode,
+  DeclaredViewportHold,
+  ViewportScroll,
+  ViewportStep,
+  HeldViewportBracket,
+  HeldViewportCandidate,
+  HeldViewportFrame,
+  HeldViewportReading,
+  HeldViewportUnavailable,
+  ReadHeldViewport,
+  ReadViewportReference,
+  HeldViewportReferenceReading,
+  CaptureLayoutGuard,
+  CaptureLayoutGuardRequest,
+  CaptureLocated,
+  CalibrationSentinel,
+} from "./types.ts"
+export {
+  OBSERVATION_OUTCOMES,
+  OBSERVATION_REASONS,
+  ASSERTION_TYPES,
+  HOST_INPUT_NAMES,
+  SILENCE_RULES,
+  KNOWN_OBSERVERS,
+  REPLY_FAILURE_MATCH_STATES,
+  frameDigests,
+  type SilenceDeclaration,
+  type SilenceRule,
+  type KnownObserver,
+  type ReplyFailureMatchState,
+  type ReplyFailureAttempt,
+  type ReplyFailureEvidence,
+} from "./types.ts"
+export type {
+  ObservationOutcome,
+  ObservationReason,
+  AssertionType,
+  Observation,
+  ConsoleBufferOwner,
+  ObservationFrame,
+  TextCellsObservationFrame,
+  TextQualification,
+  TextQualificationOwnership,
+  TextQualificationShape,
+  TextQualificationSpec,
+  TextSnapshotDiagnostic,
+  ProbeSubject,
+  ProbeSuiteManifest,
+  RunOrigin,
+  AppLaunchReceipt,
+  WindowsMesaRendererReceipt,
+  WindowsMesaRendererDllReceipt,
+  AppSourceArtifact,
+  DerivedSourceTreeArtifact,
+  ProbeAssertion,
+  ProbeWitness,
+  ColourSiblingSeparationWitness,
+  ColourNoAttributeWitness,
+  UngradedDiagnostic,
+  NotTestedCoverage,
+  HeadlessRuntimeIdentity,
+  Run,
+  HistoricalRun,
+  CapturedRunDraft,
+  OuterAppProof,
+  MuxAttachmentProof,
+  LinuxMuxAttachmentProof,
+  DarwinMuxAttachmentProof,
+  RunProvenance,
+} from "./types.ts"
+export {
+  SOURCE_NEGATIVE_REVIEW,
+  SEMANTIC_PROMPT_SOURCE_REVIEW,
+  REPLY_PATH_AUDIT_REVIEW,
+  HARNESS_INCOMPLETE_TEST,
+  HEADLESS_OBSERVABLE_REVIEW,
+  UNTESTABLE_ONLY_REVIEW_BRANCHES,
+  DECLARED_UNTESTABLE_TEST,
+  FENCED_SILENCE,
+  declaredUntestableResult,
+  fencedSilenceResult,
+  fencedSilenceStatus,
+  isDeclaredUntestable,
+  isFencedSilence,
+  SOURCE_ONLY_NEGATIVE_REVIEW_BRANCHES,
+  sgrProbe,
+  cursorProbe,
+  decrpmModeProbe,
+  decrpmPs,
+  decrpmReading,
+  decrpmReplyPattern,
+  decrpmResult,
+  DECRQSS_SGR_QUERY,
+  DECRQSS_SGR_REPLY,
+  DECRQSS_DECSCUSR_QUERY,
+  DECRQSS_DECSCUSR_REPLY,
+  decrpmStatus,
+  headlessDecrpmArm,
+  queryDecrpm,
+  sweepCellWidth,
+  cellWidthTransition,
+  type CellWidthSweep,
+  type CellWidthTransitionReads,
+  isBlank,
+  readHyperlinkMetadata,
+  readSentinelReply,
+  probe,
+  sentinelAnswer,
+  sentinelGraceMs,
+  utf8DecodingRefusal,
+  localeOf,
+  withReplyFailureEvidence,
+  type SentinelRead,
+} from "./helpers.ts"
+export {
+  beginCaptureLifecycle,
+  endCaptureLifecycle,
+  captureRegionReadbackDecision,
+  colourOnlyAttempts,
+  UNDERLINE_BAND_ROWS,
+  underlineBandAttempts,
+  underlineBandVerdict,
+  colourOnlyMismatch,
+  captureRegionCallbackResult,
+  collectorRegionRead,
+  queryPixelGeometry,
+  DEFAULT_TIMEOUT_MS,
+  originFromSentinel,
+  sentinelCellsInFrame,
+  sentinelBlockRefusal,
+  cropPositionRefusal,
+  frameBackground,
+  frameCellBlank,
+  gridMoveExemption,
+  originFollowsFromBoxA,
+  witnessProvesPitch,
+  pairMeasuredNoRowHeight,
+  CELL_EDGE_TOLERANCE_PX,
+  SENTINEL_BOX_SLACK_PX,
+  sentinelBoxDeficit,
+  sentinelFillClause,
+  type GridMove,
+  type ComparedCrop,
+  type CellRegion,
+  type PixelGeometrySource,
+  type PixelGeometry,
+  type PixelGeometryQuerySource,
+  type PixelGeometryRefusal,
+  type RegionCapture,
+  type RegionRead,
+  type RegionReadback,
+} from "./region-readback.ts"
+export {
+  assertCalibratedCaptureGeometry,
+  CALIBRATION_SENTINEL_FORMS,
+  CALIBRATION_SOLID_PAINT,
+  type CalibrationSentinelForm,
+  type CalibratedGeometrySource,
+} from "./calibrated-capture-geometry.ts"
+
+// The kind tables, so a real-backend test (packages/probes) can run every kind row's parser arm
+// against a terminal that actually implements the sequences (@cto 28450 must-fix 1, 2026-10-12).
+// The list is COMPLETE, and `region-readback-xterm.test.ts` fails when a table declared under src/
+// is not exported here: a family this list drops is invisible to that test, which is how must-fix 1's
+// protection skipped four charsets rows (@cto 28450 census check, 2026-10-12).
+export { regionReadbackProbes, type RegionReadbackRow } from "./region-readback-kind.ts"
+export {
+  attachRetainedPixels,
+  retainedPixelsRefusal,
+  setRetainedPixelSource,
+  RetainedPixelRefusal,
+  type RetainedCropPixels,
+  type RetainedPixelSource,
+} from "./retained-pixels.ts"
+export { sgrPixelsOf, type SgrPixels } from "./sgr-attribute-pixels.ts"
+export { charsetReadbackRows } from "./charsets.ts"
+export { editingReadbackRows } from "./editing.ts"
+export { eraseReadbackRows } from "./erase.ts"
+export { modesReadbackRows } from "./modes.ts"
+export { textReadbackRows } from "./text.ts"
+export { scrollbackReadbackRows, ScrollbackReadingUnavailable } from "./scrollback.ts"
+
+import { sgrProbes } from "./sgr.ts"
+import { cursorProbes } from "./cursor.ts"
+import { textProbes } from "./text.ts"
+import { eraseProbes } from "./erase.ts"
+import { editingProbes } from "./editing.ts"
+import { modesProbes } from "./modes.ts"
+import { deviceProbes } from "./device.ts"
+import { extensionsProbes, withD2LibraryObservation } from "./extensions.ts"
+import { termFootprintFor } from "./term-footprints.ts"
+export {
+  basisScopeAdmits,
+  basisScopeRefusal,
+  termFootprintFor,
+  TERM_FOOTPRINTS,
+  TERM_FOOTPRINT_NOTES,
+} from "./term-footprints.ts"
+export type { OwnerBasisScope, TermFootprint } from "./term-footprints.ts"
+import { inputProbes } from "./input.ts"
+import { resetProbes } from "./reset.ts"
+import { scrollbackProbes } from "./scrollback.ts"
+import { charsetsProbes } from "./charsets.ts"
+import { unicodeProbes } from "./unicode.ts"
+
+const clipboardProbes = extensionsProbes.filter((probe) => probe.id.startsWith("extensions.osc52-"))
+
+/** The ordered registration and declaring modules used by collection and execution identity. */
+export const PROBE_FAMILIES = [
+  // Clipboard probes run after all pixel checkpoints, including when an owned fixture is installed.
+  { module: "extensions.ts", probes: extensionsProbes.filter((probe) => !probe.id.startsWith("extensions.osc52-")) },
+  { module: "sgr.ts", probes: sgrProbes },
+  { module: "cursor.ts", probes: cursorProbes },
+  { module: "text.ts", probes: textProbes },
+  { module: "erase.ts", probes: eraseProbes },
+  { module: "editing.ts", probes: editingProbes },
+  { module: "modes.ts", probes: modesProbes },
+  { module: "device.ts", probes: deviceProbes },
+  { module: "input.ts", probes: inputProbes },
+  { module: "reset.ts", probes: resetProbes },
+  { module: "scrollback.ts", probes: scrollbackProbes },
+  { module: "charsets.ts", probes: charsetsProbes },
+  { module: "unicode.ts", probes: unicodeProbes },
+  { module: "extensions.ts", probes: clipboardProbes },
+] as const
+
+export const ALL_PROBES = PROBE_FAMILIES.flatMap(({ probes }) => probes)
+  .map(withTermFootprint)
+  .map(withD2LibraryObservation)
+
+/** Carry each probe's declared mutation footprint onto the definition (#34148).
+ * The declaration itself lives in `term-footprints.ts` so the 27 cells stay one reviewable table;
+ * an id absent from it keeps no `termFootprint`, and admission refuses it as undeclared. */
+function withTermFootprint(probe: import("./types.ts").ProbeDefinition): import("./types.ts").ProbeDefinition {
+  const termFootprint = termFootprintFor(probe.id)
+  return termFootprint === undefined ? probe : { ...probe, termFootprint }
+}
+
+/** Resolve execution inputs without changing the full catalogue or suite membership. */
+export function resolveProbeIds(
+  ids: readonly string[],
+):
+  | { result: "resolved" | "empty"; probes: import("./types.ts").ProbeDefinition[] }
+  | { result: "invalid"; unknownIds: string[]; duplicateIds: string[] } {
+  const known = new Set(ALL_PROBES.map((probe) => probe.id))
+  const seen = new Set<string>()
+  const unknownIds = new Set<string>()
+  const duplicateIds = new Set<string>()
+  for (const id of ids) {
+    if (!known.has(id)) unknownIds.add(id)
+    if (seen.has(id)) duplicateIds.add(id)
+    seen.add(id)
+  }
+  if (unknownIds.size || duplicateIds.size) {
+    return { result: "invalid", unknownIds: [...unknownIds], duplicateIds: [...duplicateIds] }
+  }
+  return { result: ids.length ? "resolved" : "empty", probes: ALL_PROBES.filter((probe) => seen.has(probe.id)) }
+}
+
+export { collectorIds } from "./helpers.ts"
+export { finalizeVisualResult, fontLigatureMuxCoverage, MUX_FONT_LIGATURE_NO_OBSERVABLE } from "./sgr.ts"
+export {
+  colourSiblingSeparation,
+  type ColourSiblingDecision,
+  type OuterColourControl,
+  type OuterColourRecord,
+} from "./sgr-colour-capture.ts"
+
+export {
+  sgrProbes,
+  cursorProbes,
+  textProbes,
+  eraseProbes,
+  editingProbes,
+  modesProbes,
+  deviceProbes,
+  extensionsProbes,
+  inputProbes,
+  resetProbes,
+  scrollbackProbes,
+  charsetsProbes,
+  unicodeProbes,
+}
+
+export {
+  MUX_OUTER_DECRQ_UNREADABLE,
+  MUX_OUTER_DECRQ_UNREADABLE_BRANCH,
+  MUX_OUTER_NO_RECORD,
+  MUX_OUTER_ROWS,
+  MUX_OUTER_REVERSE_VIDEO_ROW,
+  MUX_OUTER_UNDERLINE_COLOUR_ROWS,
+  MUX_OUTER_ROW_CONTROL_WRITE,
+  MUX_TITLE_CONTROL_WRITE,
+  muxOuterNoControlDefault,
+  muxOuterRowGrade,
+  muxReverseVideoGrade,
+  muxTitleControlNonce,
+  muxTitleControlWrite,
+  withMuxOuterRows,
+  withMuxOuterUnreadableRow,
+  type MuxOuterRow,
+  type MuxReverseVideoFindings,
+} from "./mux-outer-rows.ts"
+
+export { OSC22_CURRENT_QUERY, OSC22_SHAPE_REPLY, settledTitle } from "./extensions.ts"
+export {
+  OSC7577_2048_BYTE_64_ARGV_REPORT,
+  OSC7577_CUT_SHORT_REPORT,
+  OSC7577_MUX_SENTINEL_TOKEN,
+  OSC7577_OVER_8KIB_REPORT,
+  OSC7577_REPORTS,
+  OSC7577_RESERVED_QUERY_REPORT,
+} from "./program-resume.ts"
+export { splitDecidableBasis } from "./decidable-basis.ts"
+export type { DecidableBasis } from "./decidable-basis.ts"
+export { ENVIRONMENT_GROUP_IDS, scoredFeatureIds, isEnvironmentGroup } from "./environment-groups.ts"
+export type { EnvironmentGroupId } from "./environment-groups.ts"
+
+export { TEXT_QUALIFICATION_SPEC, TEXT_QUALIFICATION_SHAPES, textQualificationFixtures } from "./text-qualification.ts"
+
+export { PROBE_STATUSES, FEATURE_RESULT_STATUSES, HARNESS_OUTCOMES, isHarnessOutcome } from "./types.ts"
+export type {
+  ProbeStatus,
+  FeatureResultStatus,
+  ProbeAttempt,
+  CollectorSelection,
+  CollectorAttempt,
+  ProbeResult,
+  HarnessOutcome,
+  ProbeTestResult,
+  ProbeTestInput,
+  RunDraft,
+  CurrentRun,
+} from "./types.ts"
+export { initializeRunDraft, finalizeProbeResult, POINTER_NOT_QUALIFIED } from "./helpers.ts"
+
+export {
+  recordExecutedProbe,
+  recordCollectionFailure,
+  readCollectorSelection,
+  readCollectorAttempt,
+  recordCollectorSelection,
+  recordCollectorAttempt,
+  collectorAttemptDigest,
+} from "./helpers.ts"
+
+export {
+  assessTextQualification,
+  admitsTextObservation,
+  textQualificationRecipeFor,
+  textQualificationRecipeMatchesSubject,
+  TEXT_QUALIFICATION_RECIPES,
+  TEXT_QUALIFICATION_OWNERSHIP_CELL,
+  type TextQualificationRecipe,
+  type TextQualificationAssessment,
+} from "./text-qualification.ts"
