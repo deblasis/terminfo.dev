@@ -20,7 +20,7 @@ test("every symbol the interface names is declared, and nothing else is", () => 
   // `keyof` on an interface erases at runtime, so read the names from the source's own contract:
   // the interface lists them, and a missing one is a dlopen failure on a real run, not here.
   const expected = [
-    "CloseHandle", "CreateFileW", "CreateToolhelp32Snapshot", "GetConsoleProcessList", "GetConsoleScreenBufferInfo",
+    "CloseHandle", "CreateFileW", "CreateToolhelp32Snapshot", "GetConsoleScreenBufferInfo",
     "GetConsoleTitleW", "GetConsoleWindow", "GetLastError", "GetConsoleMode", "GetProcessTimes",
     "OpenProcess", "Process32FirstW", "Process32NextW", "QueryFullProcessImageNameW", "ReadConsoleOutputW",
     "SetConsoleMode", "SetConsoleTitleW", "SetLastError", "WriteConsoleW",
@@ -38,6 +38,3 @@ test("every HANDLE position is u64, never ptr", () => {
   expect(decl.OpenProcess?.args[2]).toBe(T.u32)
 })
 
-test("GetConsoleProcessList is declared with its two positions: LPDWORD buffer, DWORD count, DWORD return", () => {
-  expect(decl.GetConsoleProcessList).toEqual({ args: [T.ptr, T.u32], returns: T.u32 })
-})

@@ -72,36 +72,6 @@ export function readWindowsConsoleIdentity(kernel?: Kernel32): string {
   return String(symbols.GetConsoleWindow())
 }
 
-/** The pids attached to THIS process's console, in the order Windows lists them.
- *
- * `GetConsoleProcessList` returns the number of pids written, or, when the buffer is too small for
- * the whole list, the number the list needs; a return greater than the count given means nothing
- * was written. A count of zero is NOT a sizing call: measured, it returns zero. So the list is
- * sized with a one-word buffer and grown until the return fits. A terminal that started more than
- * one surface has more than one console host on the table, and this list is what tells which of
- * them belongs to the collector doing the reading. */
-export function readWindowsConsoleProcessIds(kernel?: Kernel32): number[] {
-  const { symbols, ptr } = kernel ?? loadKernel32()
-  // Measured: a count of 1 with one pid on the console returns 1 and writes the pid; with more
-  // pids it returns the total and writes nothing. Either way the return is the size to allocate.
-  const sizing = new Uint32Array(1)
-  let needed = symbols.GetConsoleProcessList(ptr(sizing), 1)
-  if (needed === 0) return []
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    // Headroom: a process can attach between the sizing call and this one, and a list that grew is
-    // reported by a return greater than the count given, never by a partial write.
-    const buffer = new Uint32Array(needed + 16)
-    const written = symbols.GetConsoleProcessList(ptr(buffer), buffer.length)
-    if (written === 0) return []
-    if (written > buffer.length) {
-      needed = written
-      continue
-    }
-    return Array.from(buffer.subarray(0, written))
-  }
-  throw new Error(`GetConsoleProcessList could not read a stable console process list (needs ${String(needed)})`)
-}
-
 /** The least right that answers "which executable is this pid running":
  * PROCESS_QUERY_LIMITED_INFORMATION, which a hosted runner grants without elevation. */
 export const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000

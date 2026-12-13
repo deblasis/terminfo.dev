@@ -158,45 +158,6 @@ export function consoleHostFromTable(
 }
 
 /**
- * Select the console host that belongs to THIS console, from the pids Windows reports as attached
- * to it (`GetConsoleProcessList`) and the process table. Exactly one of those pids may be a console
- * host; none or several refuses by name rather than picking one.
- *
- * Why not the terminal's only child (`consoleHostFromTable`): a terminal that starts more than one
- * surface has more than one console host as its child, and "the only child" then refuses although
- * this collector has exactly one. The pids on this console are the fact that tells them apart.
- */
-export function consoleHostForConsole(
-  consolePids: readonly number[],
-  rows: readonly WindowsProcessRow[],
-): ConsoleHostLookup {
-  if (consolePids.length === 0) {
-    return { status: "refused", reason: "no process is listed on this console, so no console host can be selected" }
-  }
-  const byPid = new Map(rows.map((row) => [row.pid, row] as const))
-  const hosts = consolePids.flatMap((pid) => {
-    const row = byPid.get(pid)
-    const image = row === undefined ? undefined : consoleHostImage(row.comm)
-    return row !== undefined && image !== undefined ? [{ row, image }] : []
-  })
-  const only = hosts[0]
-  if (only === undefined) {
-    return {
-      status: "refused",
-      reason: `no ${CONSOLE_HOST_IMAGES.join(" or ")} is among the processes on this console (${consolePids.map(String).join(", ")})`,
-    }
-  }
-  if (hosts.length > 1) {
-    const found = hosts.map(({ row }) => `${row.comm} (pid ${String(row.pid)})`).join(", ")
-    return {
-      status: "refused",
-      reason: `${String(hosts.length)} console hosts are on this console: ${found}`,
-    }
-  }
-  return { status: "named", host: { image: only.image, pid: only.row.pid, ppid: only.row.ppid } }
-}
-
-/**
  * Name the buffer owner for a terminal that has MORE THAN ONE console-host child, when every one
  * of them runs the same image. The cell read never uses the host's pid: it reads this process's
  * own CONOUT$, and the record's `ConsoleBufferOwner` is image, path and digest, never a pid. So
