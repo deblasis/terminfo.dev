@@ -120,6 +120,7 @@ import { GHOSTTY_1_4_VIEWPORT_ACTIONS, ghosttyOwnedCwd, ghosttyViewportInput } f
 import {
   HOSTED_WINDOWS_EXECUTABLE,
   hostedWindowsAppFromExecutablePath,
+  queryWindowsProcessExecutablePath,
   readWindowsProcessTable,
   requireHostedWindowsAppAncestor,
   windowsProcessAncestry,
