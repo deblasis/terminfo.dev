@@ -638,15 +638,14 @@ export async function queryWithSentinelOutcome(
   if (sequence === "\x1b[c") {
     return queryOutcome(sequence, responsePattern, timeoutMs)
   }
+  // Which side answers first decides whether the reply can be credited to the terminal: sent last,
+  // a terminal that answers the query before the host answers the sentinel leaves a reply with no
+  // sentinel in the read, which the artifact then calls the host's. Sent first, the host's answer
+  // lands at byte 0 deterministically and the terminal's reply follows.
+  const sentinelFirst = process.env.TERMINFO_SENTINEL_FIRST === "1"
+  const sent = sentinelFirst ? `\x1b[c${sequence}` : `${sequence}\x1b[c`
   return withTTYOperation(() =>
-    matchResponse(
-      responsePattern,
-      timeoutMs,
-      () => ttyHost().write(sequence + "\x1b[c", "query"),
-      true,
-      sequence + "\x1b[c",
-      graceMs,
-    ),
+    matchResponse(responsePattern, timeoutMs, () => ttyHost().write(sent, "query"), true, sent, graceMs),
   )
 }
 
