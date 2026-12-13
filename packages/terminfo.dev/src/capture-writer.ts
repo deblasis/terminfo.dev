@@ -7,7 +7,12 @@ const DA1_QUERY = "\u001b[c"
 const DA1_REPLY = /\u001b\[\?[0-9;]*c/u
 
 function replySource(sequence: string, reply: string): "host" | "terminal" | "none" {
-  const da1 = sequence !== DA1_QUERY && sequence.endsWith(DA1_QUERY) ? DA1_REPLY.exec(reply) : null
+  // The sentinel may be sent after the query (the historical order) or before it: the trace records
+  // the bytes actually written, so which end carries DA1 depends on that choice. Either way, a DA1
+  // answer at byte 0 with the query's reply after it is the terminal's reply.
+  const carriesSentinel =
+    sequence !== DA1_QUERY && (sequence.endsWith(DA1_QUERY) || sequence.startsWith(DA1_QUERY))
+  const da1 = carriesSentinel ? DA1_REPLY.exec(reply) : null
   if (da1 === null) return reply === "" ? "none" : "host"
   if (da1.index > 0) return "host"
   return da1.index + da1[0].length < reply.length ? "terminal" : "none"
