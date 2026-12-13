@@ -179,10 +179,7 @@ export function createTermProbeSource({
     query,
     queryOutcome,
     queryWithSentinel,
-    // The rows opt in from the environment; the collector's own calibration does not, because a
-    // sentinel-first read waits its grace window every time and the calibration has a fixed budget.
-    queryWithSentinelOutcome: (sequence, pattern, timeoutMs) =>
-      queryWithSentinelOutcome(sequence, pattern, timeoutMs, undefined, process.env.TERMINFO_SENTINEL_FIRST === "1"),
+    queryWithSentinelOutcome,
     queryMode,
     readInput: (pattern, timeoutMs = 1000, inject) => readResponse(pattern, timeoutMs, inject),
     readInjected: (pattern, timeoutMs, inject) => readInjectedOutcome(pattern, timeoutMs, inject),
