@@ -1054,6 +1054,12 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
               return result.frame
             },
           })
+          process.stderr.write(
+            `text qualification: ${String(textQualification.grid.rows)}x${String(textQualification.grid.cols)}, ` +
+              `${textQualification.shapes
+                .map((shape) => (shape.reason === undefined ? `${shape.shape}=ok` : `${shape.shape}=${shape.reason}`))
+                .join("; ")}\n`,
+          )
         }
         // One qualification, called from exactly one of the two points.
         if (disposeQualifiedWindow) finishCapture = qualify
