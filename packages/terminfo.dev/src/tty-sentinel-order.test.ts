@@ -34,3 +34,15 @@ test("a row that does not ask never gets DA1 first", () => {
 test("a sequence that merely contains u is not the kitty query", () => {
   expect(sentinelFirstAllowed("\x1b[?u\x1b[6n", true)).toBe(true)
 })
+
+// OSC 7501's spec requires its detection reply BEFORE the DA1 reply (program-status.ts,
+// OSC7501_EXPECTED). Sent first, DA1 arrives first and the row is called unsupported
+// ("arrived after the DA1 reply"), which run 26 shows at extensions.osc7501-query.
+test("the OSC 7501 status query keeps DA1 after it", () => {
+  expect(sentinelFirstAllowed("\x1b]7501;?\x1b\\", true)).toBe(false)
+  expect(sentinelFirstAllowed("\x1b]7501;?\u0007", true)).toBe(false)
+})
+
+test("a sequence merely containing 7501 later is not the status query", () => {
+  expect(sentinelFirstAllowed("\x1b[6n\x1b]7501;?", true)).toBe(true)
+})

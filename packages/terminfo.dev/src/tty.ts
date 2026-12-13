@@ -641,7 +641,12 @@ export async function queryOutcome(sequence: string, responsePattern: RegExp, ti
  */
 export function sentinelFirstAllowed(sequence: string, requested: boolean): boolean {
   if (!requested) return false
-  return !/^\u001b\[\?[0-9;]*u$/u.test(sequence)
+  // The kitty keyboard flag query's reply is `CSI ? flags u`; a DA1 in front of it reads as
+  // out of order. OSC 7501's spec requires its detection reply BEFORE the DA1 reply, so a
+  // sentinel in front inverts the order the row proves.
+  if (/^\u001b\[\?[0-9;]*u$/u.test(sequence)) return false
+  if (/^\u001b\]7501;/u.test(sequence)) return false
+  return true
 }
 
 /** Preserve the reason for a missing reply; DA1 is only an end marker. */
