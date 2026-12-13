@@ -633,6 +633,7 @@ export async function queryWithSentinelOutcome(
   responsePattern: RegExp,
   timeoutMs = 2000,
   graceMs: number = sentinelGraceMs(),
+  sentinelFirst = false,
 ): Promise<QueryOutcome> {
   // DA1 is the requested answer here; a second DA1 cannot distinguish it from a sentinel.
   if (sequence === "\x1b[c") {
@@ -642,7 +643,6 @@ export async function queryWithSentinelOutcome(
   // a terminal that answers the query before the host answers the sentinel leaves a reply with no
   // sentinel in the read, which the artifact then calls the host's. Sent first, the host's answer
   // lands at byte 0 deterministically and the terminal's reply follows.
-  const sentinelFirst = process.env.TERMINFO_SENTINEL_FIRST === "1"
   const sent = sentinelFirst ? `\x1b[c${sequence}` : `${sequence}\x1b[c`
   return withTTYOperation(() =>
     matchResponse(responsePattern, timeoutMs, () => ttyHost().write(sent, "query"), true, sent, graceMs),
