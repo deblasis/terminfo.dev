@@ -627,6 +627,23 @@ export async function queryOutcome(sequence: string, responsePattern: RegExp, ti
   )
 }
 
+/**
+ * Whether this query may carry its DA1 sentinel in front.
+ *
+ * Measured, the terminal answers the sentinel and the query itself (the replies carry ghostty's
+ * DA1 `ESC[?62;4;22;52c`, its tertiary DA `ESC P!|`, and `xterm-ghostty` for XTGETTCAP), so a
+ * sentinel written first puts the terminal's DA1 at byte 0 of the read, which is what credits the
+ * row to the terminal.
+ *
+ * The kitty keyboard flag query is the exception: its reply is `CSI ? flags u`, and a DA1 in
+ * front makes the row's own parser read the flags as out of order. Measured in runs 17, 21, 22
+ * and 25: the six extensions.kitty-keyboard rows and input.csi-u became probe-invalid.
+ */
+export function sentinelFirstAllowed(sequence: string, requested: boolean): boolean {
+  if (!requested) return false
+  return !/^\u001b\[\?[0-9;]*u$/u.test(sequence)
+}
+
 /** Preserve the reason for a missing reply; DA1 is only an end marker. */
 export async function queryWithSentinelOutcome(
   sequence: string,
@@ -639,11 +656,13 @@ export async function queryWithSentinelOutcome(
   if (sequence === "\x1b[c") {
     return queryOutcome(sequence, responsePattern, timeoutMs)
   }
-  // Which side answers first decides whether the reply can be credited to the terminal: sent last,
-  // a terminal that answers the query before the host answers the sentinel leaves a reply with no
-  // sentinel in the read, which the artifact then calls the host's. Sent first, the host's answer
-  // lands at byte 0 deterministically and the terminal's reply follows.
-  const sent = sentinelFirst ? `\x1b[c${sequence}` : `${sequence}\x1b[c`
+  // The order decides whether the row can be credited to the terminal. Measured, the terminal
+  // answers both: the read carries ghostty's DA1, its tertiary DA and xterm-ghostty. Sent last, a
+  // terminal that answers the query first leaves a reply whose DA1 is not at byte 0, which the
+  // artifact then calls the host's; sent first, the DA1 is at byte 0 and the query's answer
+  // follows. The kitty flag query is the exception and the predicate knows it.
+  const first = sentinelFirstAllowed(sequence, sentinelFirst)
+  const sent = first ? `\x1b[c${sequence}` : `${sequence}\x1b[c`
   return withTTYOperation(() =>
     matchResponse(responsePattern, timeoutMs, () => ttyHost().write(sent, "query"), true, sent, graceMs),
   )
