@@ -88,12 +88,19 @@ try {
   Add-Type -AssemblyName UIAutomationTypes
   $element = [System.Windows.Automation.AutomationElement]
   $scope = [System.Windows.Automation.TreeScope]
-  $byPid = New-Object System.Windows.Automation.PropertyCondition($element::ProcessIdProperty, $ownerPid)
   $byClass = New-Object System.Windows.Automation.PropertyCondition($element::ClassNameProperty, $className)
   $controls = New-Object System.Collections.Generic.List[System.Windows.Automation.AutomationElement]
-  foreach ($window in $element::RootElement.FindAll($scope::Children, $byPid)) {
-    foreach ($control in $window.FindAll($scope::Descendants, $byClass)) { $controls.Add($control) }
+  # NOT RootElement.FindAll: that asks the desktop to enumerate every top-level window, and against
+  # an app whose enumeration does not answer it never returns (measured: 60 s cap, on a screen the
+  # app itself read in 1.7 s). The process reports its own main window; go straight to it.
+  $ownerProcess = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+  $windowHandle = if ($ownerProcess) { $ownerProcess.MainWindowHandle } else { [IntPtr]::Zero }
+  if ($windowHandle -eq [IntPtr]::Zero) {
+    Refuse ($appLabel + ' (pid ' + $ownerPid + ') reports no main window handle, so its ' + $className + ' cannot be reached')
+    exit 0
   }
+  $window = $element::FromHandle($windowHandle)
+  foreach ($control in $window.FindAll($scope::Descendants, $byClass)) { $controls.Add($control) }
   if ($controls.Count -ne 1) {
     Refuse ($appLabel + ' (pid ' + $ownerPid + ') exposes ' + $controls.Count + ' ' + $className + ' elements; exactly one is required')
     exit 0
