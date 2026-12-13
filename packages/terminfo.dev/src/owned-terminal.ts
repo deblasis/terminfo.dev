@@ -155,7 +155,6 @@ import { REX_GUI_EXECUTABLE_PATH, REX_SERVER_EXECUTABLE_SUFFIX, rexSessionName }
 import {
   createLineRenditionTracker,
   readWindowsTerminalRows,
-  readWindowsTerminalText,
 } from "./windows-terminal-text.ts"
 import {
   fenceWezTermText,
@@ -3524,15 +3523,24 @@ export async function createOwnedTerminal(options: {
           }
           const doubled = renditions?.refusal()
           if (doubled !== undefined) return { status: "refused", reason: doubled }
-          return readWindowsTerminalText({
-            pid: windowsTerminalPid,
-            cols: geometry.cols,
-            rows: geometry.rows,
-            className: windowsTextClassName,
-            appLabel: windowsTextAppLabel,
+          // This process's own console buffer, the route the ownership witness already proves,
+          // not a window found by handle. Wintty runs the launch command twice; the clone that
+          // loses the lock exits at once and its surface shows Wintty's exit prompt. The window
+          // route cannot tell two same-sized surfaces apart and read the dead clone (run 23: the
+          // restored blank grid held "Process exited. Press any key to close the terminal.").
+          const host = await readConsoleHostCells()
+          if (host.status === "refused") return { status: "refused", reason: host.reason }
+          return {
+            status: "read",
             app: windowsTextApp ?? "windows-terminal",
-            ...(windowsTextApp === "wintty" ? { settleGapMs: WINTTY_TEXT_CACHE_MS + 150 } : {}),
-          })
+            cells: {
+              cols: host.grid.cols,
+              rows: host.grid.rows,
+              text: host.grid.text,
+              paddedRows: [],
+              droppedLines: 0,
+            },
+          }
         },
       }),
       ...(readOwnedWindowsRows !== undefined && {
