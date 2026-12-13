@@ -91,11 +91,13 @@ import {
   readConsoleTitle,
   readWindowsConsoleGeometry,
   readWindowsConsoleIdentity,
+  readWindowsConsoleProcessIds,
   writeConsoleCellsRaw,
   writeConsoleTitle,
 } from "./windows-console-ffi.ts"
 import {
   consoleBufferOwner,
+  consoleHostForConsole,
   consoleHostFromTable,
   consoleIdentityMismatch,
   readWindowsConsoleCells,
@@ -2186,10 +2188,13 @@ export async function createOwnedTerminal(options: {
     if (launched.id === "wezterm") {
       windowsWezTermExecutable = win32.join(win32.dirname(launch.executablePath), "wezterm.exe")
     }
+    // This collector's own console host, not the terminal's only child: a terminal that starts
+    // more than one surface (Wintty does) has more than one console-host child, and the only-child
+    // rule refused in every owned run. The pids on THIS console say which one is ours.
     windowsConsoleHost =
       launched.id === "conhost"
         ? { status: "named", host: { image: "conhost.exe", pid: hostedAncestor.pid, ppid: hostedAncestor.ppid } }
-        : consoleHostFromTable(hostedAncestor.pid, windowsTable)
+        : consoleHostForConsole(readWindowsConsoleProcessIds(windowsKernel), windowsTable)
     process.stderr.write(
       `Owned Windows console buffer owner: ${
         windowsConsoleHost.status === "named"

@@ -37,6 +37,7 @@ export interface Kernel32Symbols {
   SetConsoleMode: Kernel32Symbol
   WriteConsoleW: Kernel32Symbol
   GetConsoleWindow: Kernel32HandleSymbol
+  GetConsoleProcessList: Kernel32Symbol
   CreateToolhelp32Snapshot: Kernel32HandleSymbol
   Process32FirstW: Kernel32Symbol
   Process32NextW: Kernel32Symbol
@@ -110,6 +111,10 @@ export function kernel32Declaration(types: {
     // lpReserved (NULL) -> BOOL. The ownership witness's one write (#30720).
     WriteConsoleW: { args: [types.u64, types.ptr, types.u32, types.ptr, types.ptr], returns: types.i32 },
     GetConsoleWindow: { args: [], returns: types.u64 },
+    // lpdwProcessList LPDWORD, dwProcessCount u32 -> u32: the number of pids written, or the count
+    // the buffer needs when it is too small (the buffer is then left untouched). The pids attached
+    // to THIS console, which is how the arm names its own console host among several.
+    GetConsoleProcessList: { args: [types.ptr, types.u32], returns: types.u32 },
     CreateToolhelp32Snapshot: { args: [types.u32, types.u32], returns: types.u64 },
     Process32FirstW: { args: [types.u64, types.ptr], returns: types.i32 },
     Process32NextW: { args: [types.u64, types.ptr], returns: types.i32 },
