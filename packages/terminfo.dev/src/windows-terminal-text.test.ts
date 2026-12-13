@@ -35,3 +35,23 @@ test("readWindowsTerminalRows passes the app's pid through, and a non-count pid 
   expect(() => windowsTerminalTextScript(4242, 0)).toThrow(/rows is not a count/u)
   expect(typeof readWindowsTerminalRows).toBe("function")
 })
+
+// Measured on a live Wintty (d119cd5693): its UIA document is "scrollback + viewport"
+// (NativeMethods.SurfaceReadScreenText's own comment), and the provider caches it for 500 ms
+// (TerminalAutomationPeer "refreshed at most every 500ms", CachedValue). The screen is therefore the
+// document's TAIL, and a stability pair must span that cache window.
+
+test("the screen is the tail of the document, not the head of the visible range", () => {
+  const code = codeLines(windowsTerminalTextScript(4242, 28, "TerminalControl", "Wintty"))
+  expect(code.some((line) => line.includes("$visible.GetText(-1)"))).toBe(true)
+  expect(code.some((line) => line.includes("$all.Length - $rows"))).toBe(true)
+  // The old walk from the visible start is gone: on Wintty it returned the oldest scrollback line.
+  expect(code.some((line) => line.includes("MoveEndpointByRange($end, $cursor, $start)"))).toBe(false)
+})
+
+test("a caller can ask for a settle gap that spans the provider's cache window", () => {
+  const code = codeLines(windowsTerminalTextScript(4242, 28, "TerminalControl", "Wintty", 650))
+  expect(code.some((line) => line.includes("$gapMs = 650"))).toBe(true)
+  const defaults = codeLines(windowsTerminalTextScript(4242, 28, "TerminalControl", "Wintty"))
+  expect(defaults.some((line) => line.includes("$gapMs = 50"))).toBe(true)
+})

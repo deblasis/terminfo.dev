@@ -53,10 +53,12 @@ export function windowsTerminalTextScript(
   rows: number,
   className = "TermControl",
   appLabel = "Windows Terminal",
+  settleGapMs: number = SETTLE_GAP_MS,
 ): string {
   for (const [name, value] of [
     ["pid", pid],
     ["rows", rows],
+    ["settleGapMs", settleGapMs],
   ] as const) {
     if (!Number.isSafeInteger(value) || value < 1) {
       throw new Error(`${appLabel} text read: ${name} is not a count: ${String(value)}`)
@@ -73,7 +75,7 @@ $ownerPid = ${String(pid)}
 $rows = ${String(rows)}
 $className = '${className}'
 $appLabel = '${appLabel}'
-$gapMs = ${String(SETTLE_GAP_MS)}
+$gapMs = ${String(settleGapMs)}
 $pairs = ${String(SETTLE_PAIRS)}
 $stdout = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object System.Text.UTF8Encoding($false)))
 function Send([string]$json) { $stdout.Write($json); $stdout.Flush() }
@@ -106,24 +108,21 @@ try {
     exit 0
   }
   $pattern = $controls[0].GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
-  $start = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start
   $end = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::End
-  $line = [System.Windows.Automation.Text.TextUnit]::Line
   $document = $pattern.DocumentRange
   function Read-Screen {
     $ranges = $pattern.GetVisibleRanges()
     if ($ranges.Length -ne 1) { throw ('the ' + $className + ' reports ' + $ranges.Length + ' visible ranges; exactly one is required') }
     $visible = $ranges[0]
-    $cursor = $visible.Clone()
-    $cursor.MoveEndpointByRange($end, $cursor, $start)
+    # The screen is the TAIL of the text. Wintty's document is "scrollback + viewport"
+    # (NativeMethods.SurfaceReadScreenText), so its head is the oldest scrollback line; Windows Terminal
+    # clamps its visible range to the screen, where the tail of a screen-sized text is the same rows.
+    $all = $visible.GetText(-1).Split([char]10)
+    for ($i = 0; $i -lt $all.Length; $i++) { $all[$i] = $all[$i].TrimEnd([char]13) }
+    if ($all.Length -gt 1 -and $all[$all.Length - 1] -eq '') { $all = $all[0..($all.Length - 2)] }
+    $startIndex = [Math]::Max(0, $all.Length - $rows)
     $read = New-Object System.Collections.Generic.List[string]
-    while ($read.Count -lt $rows) {
-      $unit = $cursor.Clone()
-      $unit.ExpandToEnclosingUnit($line)
-      if ($unit.CompareEndpoints($start, $visible, $end) -ge 0) { break }
-      $read.Add($unit.GetText(-1))
-      if ($cursor.Move($line, 1) -eq 0) { break }
-    }
+    for ($i = $startIndex; $i -lt $all.Length; $i++) { $read.Add($all[$i]) }
     # WT ends its document below the later of the last non-space character and the cursor, and clamps
     # the visible range there: every row below that end holds no character (UiaTextRangeBase 1.21).
     $ended = $visible.CompareEndpoints($end, $document, $end) -ge 0
@@ -172,6 +171,12 @@ export interface WindowsTerminalTextOptions {
   readonly appLabel?: string
   /** The app id the mapped cells are returned as. */
   readonly app?: "windows-terminal" | "wintty"
+  /**
+   * How long the two reads of a stability pair are spaced, in ms. A provider that caches its text
+   * (Wintty: 500 ms) needs a gap longer than its cache window, or two reads agree on one stale
+   * snapshot and the pair proves nothing.
+   */
+  readonly settleGapMs?: number
 }
 
 const unitRows = (value: unknown): readonly string[] | undefined =>
@@ -233,7 +238,7 @@ export function readWindowsTerminalRows(options: WindowsTerminalTextOptions): Wi
   const run = options.run ?? ((script: string) => runPowerShell(script, options.timeoutMs ?? 15_000))
   const appLabel = options.appLabel ?? "Windows Terminal"
   const classified = classifyPowerShellReply(
-    run(windowsTerminalTextScript(options.pid, options.rows, options.className, options.appLabel)),
+    run(windowsTerminalTextScript(options.pid, options.rows, options.className, options.appLabel, options.settleGapMs)),
     {
       subject: appLabel,
       read: "the UI Automation read",

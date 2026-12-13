@@ -181,6 +181,12 @@ export type GeometrySource =
  * WHICH read answered instead of naming the primary when the fallback did. */
 const WINDOWS_FFI_SOURCE = "GetConsoleScreenBufferInfo on the collector's own CONOUT$" as const
 const WINDOWS_MODE_CON_SOURCE = "`mode con` on the collector's own console" as const
+/**
+ * Wintty's UIA text provider caches the screen for this long ("Refreshed at most every 500ms",
+ * TerminalAutomationPeer; CachedValue). A stability pair spaced closer than this reads one stale
+ * snapshot twice and agrees with itself, so the arm spaces the pair beyond it.
+ */
+const WINTTY_TEXT_CACHE_MS = 500
 
 export type GeometryMeasurement =
   | {
@@ -2782,6 +2788,7 @@ export async function createOwnedTerminal(options: {
               rows: geometry.rows,
               className: windowsTextClassName,
               appLabel: windowsTextAppLabel,
+              ...(windowsTextApp === "wintty" ? { settleGapMs: WINTTY_TEXT_CACHE_MS + 150 } : {}),
             })
         : wezTermExecutable !== undefined
           ? (geometry: { rows: number; cols: number }) =>
@@ -3493,6 +3500,7 @@ export async function createOwnedTerminal(options: {
             className: windowsTextClassName,
             appLabel: windowsTextAppLabel,
             app: windowsTextApp ?? "windows-terminal",
+            ...(windowsTextApp === "wintty" ? { settleGapMs: WINTTY_TEXT_CACHE_MS + 150 } : {}),
           })
         },
       }),
