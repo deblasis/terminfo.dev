@@ -1619,7 +1619,15 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
             const darwinCommandFailure =
               process.platform === "darwin" && causes.some((cause) => cause.captureCommand !== undefined)
             const outsideRefusal = paintOutsideGridRefusal(error)
-            if (error.name !== "CaptureCalibrationRefused" && !darwinCommandFailure && outsideRefusal === undefined) {
+            // A paint timeout means the pixel oracle could not be established for this window. That is
+            // a refusal of the pixel route, which every pixel row names and the text/query rows do not
+            // need: losing the whole run to it discards rows the pixel route never touched.
+            if (
+              error.name !== "CaptureCalibrationRefused" &&
+              error.name !== "CapturePaintTimeout" &&
+              !darwinCommandFailure &&
+              outsideRefusal === undefined
+            ) {
               throw error
             }
             calibrationError = error
