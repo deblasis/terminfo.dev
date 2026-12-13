@@ -89,16 +89,17 @@ import {
 } from "@terminfo/probe-defs"
 import {
   readConsoleTitle,
+  readProcessImagePath,
   readWindowsConsoleGeometry,
   readWindowsConsoleIdentity,
-  readWindowsConsoleProcessIds,
   writeConsoleCellsRaw,
   writeConsoleTitle,
 } from "./windows-console-ffi.ts"
 import {
+  CONSOLE_HOST_IMAGES,
   consoleBufferOwner,
-  consoleHostForConsole,
   consoleHostFromTable,
+  consoleHostsSharingImage,
   consoleIdentityMismatch,
   readWindowsConsoleCells,
   resolveConsoleHostIdentity,
@@ -125,12 +126,14 @@ import {
   queryWindowsProcessExecutablePath,
   readWindowsProcessTable,
   requireHostedWindowsAppAncestor,
+  windowsCommBase,
   windowsProcessAncestry,
   type HostedWindowsApp,
   type HostedWindowsAppId,
+  type WindowsProcessRow,
 } from "./windows-process-ancestry.ts"
 import { launchRunIdMismatch, requireSingleProcessWithImage, type WindowsOwnedLaunch } from "./windows-owned-launch.ts"
-import { loadKernel32 } from "./windows-kernel32.ts"
+import { loadKernel32, type Kernel32 } from "./windows-kernel32.ts"
 import { createWitnessClient } from "./witness-window.ts"
 import type { LedgerAttribute } from "./probes/attribute-ledger.ts"
 import {
@@ -1855,6 +1858,27 @@ async function readHostedGhosttySemanticCwd(input: {
   }
 }
 
+/**
+ * The buffer owner for the owned Windows arm. The hosted rule names the terminal's only
+ * console-host child. A terminal that starts more than one surface has more than one, and the
+ * rule refuses; that refusal then denies the ownership witness its read, though the read never
+ * uses the host's pid. So with several candidates the owner is named only when every one of them
+ * is proven to be the same image at the same path (`consoleHostsSharingImage`), which makes the
+ * citation identical whichever served this console. Anything else keeps the refusal, by name.
+ */
+function ownedConsoleHostLookup(
+  terminalPid: number,
+  table: readonly WindowsProcessRow[],
+  kernel: Kernel32,
+): ConsoleHostLookup {
+  // Only a child whose image is a console host is a candidate; the selection proves the rest.
+  const candidates = table.filter(
+    (row) => row.ppid === terminalPid && CONSOLE_HOST_IMAGES.some((image) => windowsCommBase(image) === windowsCommBase(row.comm)),
+  )
+  if (candidates.length <= 1) return consoleHostFromTable(terminalPid, table)
+  return consoleHostsSharingImage(candidates, (pid) => readProcessImagePath(pid, kernel))
+}
+
 /** The only path that registers a grant: platform validation, optional Linux fixture, then geometry. */
 export async function createOwnedTerminal(options: {
   captureRunId: string
@@ -2188,13 +2212,15 @@ export async function createOwnedTerminal(options: {
     if (launched.id === "wezterm") {
       windowsWezTermExecutable = win32.join(win32.dirname(launch.executablePath), "wezterm.exe")
     }
-    // This collector's own console host, not the terminal's only child: a terminal that starts
-    // more than one surface (Wintty does) has more than one console-host child, and the only-child
-    // rule refused in every owned run. The pids on THIS console say which one is ours.
+    // The buffer owner. One console-host child of the terminal: that one, as the hosted arm does.
+    // More than one (Wintty starts two surfaces): the only-child rule refuses, and the refusal then
+    // denies the ownership witness its read. The read never uses the host's pid, so when every
+    // candidate is proven to be one image at one path, the citation is the same whichever served
+    // this console and one may be named without claiming which. Anything else still refuses.
     windowsConsoleHost =
       launched.id === "conhost"
         ? { status: "named", host: { image: "conhost.exe", pid: hostedAncestor.pid, ppid: hostedAncestor.ppid } }
-        : consoleHostForConsole(readWindowsConsoleProcessIds(windowsKernel), windowsTable)
+        : ownedConsoleHostLookup(hostedAncestor.pid, windowsTable, windowsKernel)
     process.stderr.write(
       `Owned Windows console buffer owner: ${
         windowsConsoleHost.status === "named"

@@ -196,6 +196,52 @@ export function consoleHostForConsole(
   return { status: "named", host: { image: only.image, pid: only.row.pid, ppid: only.row.ppid } }
 }
 
+/**
+ * Name the buffer owner for a terminal that has MORE THAN ONE console-host child, when every one
+ * of them runs the same image. The cell read never uses the host's pid: it reads this process's
+ * own CONOUT$, and the record's `ConsoleBufferOwner` is image, path and digest, never a pid. So
+ * once the candidates are proven to be one image, the citation a read makes is the same whichever
+ * of them served the console, and one of them may be named without claiming which.
+ *
+ * Anything that breaks that proof refuses by name: a candidate with another image name, a path
+ * this run cannot read (it is not skipped: an unreadable candidate could be the one that differs),
+ * two different paths. No candidate refuses too.
+ */
+export function consoleHostsSharingImage(
+  candidates: readonly WindowsProcessRow[],
+  imagePath: (pid: number) => ExecutablePathLookup,
+): ConsoleHostLookup {
+  const hosts = candidates.flatMap((row) => {
+    const image = consoleHostImage(row.comm)
+    return image === undefined ? [] : [{ row, image }]
+  })
+  const first = hosts[0]
+  if (first === undefined) {
+    return { status: "refused", reason: "no console host among the candidates, so no buffer owner can be named" }
+  }
+  const images = new Set(hosts.map(({ image }) => image))
+  if (images.size > 1) {
+    const found = hosts.map(({ row }) => `${row.comm} (pid ${String(row.pid)})`).join(", ")
+    return { status: "refused", reason: `the terminal's console hosts run different images: ${found}` }
+  }
+  const paths = hosts.map(({ row }) => {
+    const resolved = imagePath(row.pid)
+    if (resolved.status === "refused") {
+      return { status: "refused" as const, reason: `console host pid ${String(row.pid)}: ${resolved.reason}` }
+    }
+    return { status: "named" as const, path: resolved.path }
+  })
+  const unreadable = paths.find((entry) => entry.status === "refused")
+  if (unreadable !== undefined) {
+    return unreadable.status === "refused" ? unreadable : { status: "refused", reason: "unreachable" }
+  }
+  const named = paths.flatMap((entry) => (entry.status === "named" ? [entry.path] : []))
+  if (new Set(named).size > 1) {
+    return { status: "refused", reason: `the terminal's console hosts are the same image at different paths: ${named.join(", ")}` }
+  }
+  return { status: "named", host: { image: first.image, pid: first.row.pid, ppid: first.row.ppid } }
+}
+
 /** The buffer owner a cell read may use, or the named reason there is none. A read on an unnamed
  * buffer cannot be cited as evidence, so an unnamed lookup becomes a refusal here; the read
  * refuses a missing owner as well. The undefined arm is this function's domain — readCells never
