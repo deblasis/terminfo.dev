@@ -24,11 +24,13 @@ function consoleHostBinary(run: CapturedRunDraft): string {
   const [host] = hosts
   if (host !== undefined) return host
   const receipt = run.rawReplies["collector.terminalOwnership"]
-  const image =
-    receipt === undefined
-      ? undefined
-      : (JSON.parse(receipt) as { windowsHosted?: { consoleHost?: { image?: unknown } } }).windowsHosted?.consoleHost
-          ?.image
+  const ownership = receipt === undefined ? undefined : (JSON.parse(receipt) as Record<string, unknown>)
+  // The hosted arm records its host under windowsHosted and the owned arm under windowsOwned; both
+  // name the program whose buffer a cell read returns.
+  const windowsOwnership = (ownership && (ownership.windowsHosted ?? ownership.windowsOwned)) as
+    | { consoleHost?: { image?: unknown } }
+    | undefined
+  const image = windowsOwnership?.consoleHost?.image
   return typeof image === "string" && image !== "" ? image : "(console host binary not recorded)"
 }
 

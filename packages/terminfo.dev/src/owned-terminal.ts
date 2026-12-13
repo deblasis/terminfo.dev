@@ -126,6 +126,7 @@ import {
   type HostedWindowsApp,
   type HostedWindowsAppId,
 } from "./windows-process-ancestry.ts"
+import { launchRunIdMismatch, requireSingleProcessWithImage, type WindowsOwnedLaunch } from "./windows-owned-launch.ts"
 import { loadKernel32 } from "./windows-kernel32.ts"
 import { createWitnessClient } from "./witness-window.ts"
 import type { LedgerAttribute } from "./probes/attribute-ledger.ts"
@@ -1857,8 +1858,13 @@ export async function createOwnedTerminal(options: {
   darwinMux?: DarwinMuxInput
   /** Retain this outer collector's identity before the launcher attaches a mux. */
   darwinPreflight?: boolean
-  darwinHosted?: { receiptPath: string }
   windowsHosted?: { receiptPath: string }
+  /**
+   * The owned Windows arm: no receipt. The launch names the executable it started, and the arm
+   * measures the rest (the run id, the ancestry, the image, one instance). It claims only that this
+   * collector was started by that terminal; nothing about the machine.
+   */
+  windowsOwned?: { launch: WindowsOwnedLaunch }
   /** The collector's already-owned window capture, called before native semantic fixture restoration. */
   appSemanticCapture?: (featureId: string, phase: string) => Promise<unknown>
   /** The collector's one installed Darwin capture owner, bound after this terminal is constructed. */
@@ -1877,10 +1883,11 @@ export async function createOwnedTerminal(options: {
     darwinPreflight,
     darwinHosted,
     windowsHosted,
+    windowsOwned,
   } = options
   if (!/^[0-9a-f]{32}$/.test(captureRunId)) throw new Error("Invalid capture run ID for owned terminal")
   if (!/^[0-9a-f]{32}$/.test(expectedLaunchRunId)) throw new Error("Invalid launch run ID for owned terminal")
-  const armCount = [linux, terminalApp, processOwner, darwinHosted, windowsHosted].filter(Boolean).length
+  const armCount = [linux, terminalApp, processOwner, darwinHosted, windowsHosted, windowsOwned].filter(Boolean).length
   if (armCount !== 1) throw new Error("Owned terminal requires exactly one platform receipt")
   let binding: OutputBinding
   let hostedApp: HostedDarwinApp | undefined
@@ -2072,8 +2079,7 @@ export async function createOwnedTerminal(options: {
       maxBuffer: 256,
     }).trim()
     process.stderr.write(`Hosted Darwin measured ps -p 1 -o comm=: ${JSON.stringify(hostedPid1Comm)}\n`)
-  } else {
-    if (!windowsHosted) throw new Error("Owned terminal requires exactly one platform receipt")
+  } else if (windowsHosted) {
     if (process.platform !== "win32") throw new Error("Owned Windows hosted terminal requires Windows")
     const receipt = readDisposableReceipt(windowsHosted.receiptPath)
     if (receipt.kind !== "github-hosted-runner") {
@@ -2125,6 +2131,68 @@ export async function createOwnedTerminal(options: {
     windowsConsoleIdentity = readWindowsConsoleIdentity(windowsKernel)
     binding = windowsHostedOutput(out, windowsConsoleIdentity)
     hostedReceiptSha256 = receipt.sha256
+  } else {
+    // The owned Windows arm. No receipt is read here, by design: the hosted arm's receipt claims a
+    // disposable VM, this machine is not one, and a run cannot be both arms at once.
+    if (!windowsOwned) throw new Error("Owned terminal requires exactly one platform receipt")
+    if (process.platform !== "win32") throw new Error("Owned Windows terminal requires Windows")
+    if (process.env.TERMINFO_DISPOSABLE_RECEIPT !== undefined) {
+      throw new Error("Owned Windows terminal refuses a run that also presents a disposable-ownership receipt")
+    }
+    const launch = windowsOwned.launch
+    // Fact 1: the terminal was started with THIS run's id. The launch script sets both variables.
+    const mismatch = launchRunIdMismatch(expectedLaunchRunId, process.env.WINTTY_TEST_RUN_ID)
+    if (mismatch !== undefined) throw new Error(`Owned Windows terminal: ${mismatch}`)
+    // The walk runs and PRINTS before anything is refused, as the hosted arm does, so a refusal
+    // still leaves the measured chain in the artifact.
+    windowsKernel = loadKernel32()
+    const windowsTable = readWindowsProcessTable(process, windowsKernel)
+    const windowsAncestry = windowsProcessAncestry(windowsTable, process.pid)
+    process.stderr.write(
+      `Owned Windows measured process ancestry: ${windowsAncestry.map((row) => `${String(row.pid)}:${row.comm}`).join(" <- ")}\n`,
+    )
+    // Fact 2: this collector descends from exactly one known terminal, and no second one.
+    const launched = hostedWindowsAppFromExecutablePath(launch.executablePath)
+    hostedWindowsApp = launched
+    hostedAncestor = requireHostedWindowsAppAncestor(launched.comm, windowsAncestry)
+    // Fact 3: the ancestor runs the image the launch named, read from the process, not from argv.
+    const ancestorImage = queryWindowsProcessExecutablePath(hostedAncestor.pid, windowsKernel)
+    if (win32.normalize(ancestorImage).toLowerCase() !== win32.normalize(launch.executablePath).toLowerCase()) {
+      throw new Error(
+        `Owned Windows terminal: the ancestor pid ${String(hostedAncestor.pid)} runs ${JSON.stringify(ancestorImage)}, not the launched ${JSON.stringify(launch.executablePath)}`,
+      )
+    }
+    // Fact 4: one instance of that image on the whole machine. The launch isolates one; a second
+    // means it did not, and then no process here can stand for "the" subject.
+    const instance = requireSingleProcessWithImage(windowsTable, launch.executablePath, (pid) => {
+      try {
+        return { pid, executablePath: queryWindowsProcessExecutablePath(pid, windowsKernel as never) }
+      } catch {
+        return undefined
+      }
+    })
+    if (instance.pid !== hostedAncestor.pid) {
+      throw new Error(
+        `Owned Windows terminal: the only instance of the launched image is pid ${String(instance.pid)}, but this collector descends from pid ${String(hostedAncestor.pid)}`,
+      )
+    }
+    if (launched.id === "wezterm") {
+      windowsWezTermExecutable = win32.join(win32.dirname(launch.executablePath), "wezterm.exe")
+    }
+    windowsConsoleHost =
+      launched.id === "conhost"
+        ? { status: "named", host: { image: "conhost.exe", pid: hostedAncestor.pid, ppid: hostedAncestor.ppid } }
+        : consoleHostFromTable(hostedAncestor.pid, windowsTable)
+    process.stderr.write(
+      `Owned Windows console buffer owner: ${
+        windowsConsoleHost.status === "named"
+          ? `${windowsConsoleHost.host.image} (pid ${String(windowsConsoleHost.host.pid)}, parent ${String(windowsConsoleHost.host.ppid)})`
+          : `refused: ${windowsConsoleHost.reason}`
+      }\n`,
+    )
+    // Fact 5: the collector's own console, the same binding the hosted arm makes.
+    windowsConsoleIdentity = readWindowsConsoleIdentity(windowsKernel)
+    binding = windowsHostedOutput(out, windowsConsoleIdentity)
   }
   let clipboard: OwnedTerminal["clipboard"]
   const kittyOwner =
@@ -2650,7 +2718,7 @@ export async function createOwnedTerminal(options: {
         processOwnerAssertion: parseProcessOwnerAssertion(processOwner),
         ownerAssertionSource: "authenticated-admin-request",
       }),
-      ...(hostedWindowsApp && {
+      ...(windowsHosted && hostedWindowsApp && {
         windowsHosted: {
           appId: hostedWindowsApp.id,
           ancestor: hostedAncestor,
@@ -2659,6 +2727,19 @@ export async function createOwnedTerminal(options: {
           consoleHostRefusal: windowsConsoleHost?.status === "refused" ? windowsConsoleHost.reason : null,
           receiptKind: "github-hosted-runner",
           receiptSha256: hostedReceiptSha256,
+        },
+      }),
+      ...(windowsOwned && hostedWindowsApp && {
+        // An owned-host measurement. It names no receipt kind, because none was read: the launch
+        // proved the five facts below and claimed nothing about the machine.
+        windowsOwned: {
+          appId: hostedWindowsApp.id,
+          executablePath: windowsOwned.launch.executablePath,
+          ancestor: hostedAncestor,
+          launchRunId: expectedLaunchRunId,
+          instancePid: hostedAncestor.pid,
+          consoleHost: windowsConsoleHost?.status === "named" ? windowsConsoleHost.host : null,
+          consoleHostRefusal: windowsConsoleHost?.status === "refused" ? windowsConsoleHost.reason : null,
         },
       }),
       ...(hostedApp && {

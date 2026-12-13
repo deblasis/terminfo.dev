@@ -249,3 +249,45 @@ test("Linux Ghostty 1.4.0 has no viewport route until its calibration renewal su
     LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
   )
 })
+
+// The owned Windows arm. It reads no receipt, so its refusals are what keep an owned-host run from
+// being mistaken for a hosted one: a run cannot be both arms, and it cannot present a receipt.
+const ownedRun = "d".repeat(32)
+const ownedLaunch = { launch: { executablePath: "C:\\fixture\\Wintty.exe" } }
+
+test("the owned Windows arm and the hosted arm cannot both be named", async () => {
+  await expect(
+    createOwnedTerminal({
+      captureRunId: ownedRun,
+      out: process.stdout,
+      expectedLaunchRunId: ownedRun,
+      windowsHosted: { receiptPath: "C:\\fixture\\never-read.json" },
+      windowsOwned: ownedLaunch,
+    }),
+  ).rejects.toThrow(/exactly one platform receipt/)
+})
+
+test("the owned Windows arm refuses a run that also presents a disposable receipt, before any live read", async () => {
+  // On Windows the arm reaches its receipt check first; elsewhere it refuses by platform. Either
+  // way the run does not become owned, which is the property under test.
+  const previous = process.env.TERMINFO_DISPOSABLE_RECEIPT
+  process.env.TERMINFO_DISPOSABLE_RECEIPT = "C:\\fixture\\hosted.json"
+  try {
+    const refusal = await createOwnedTerminal({
+      captureRunId: ownedRun,
+      out: process.stdout,
+      expectedLaunchRunId: ownedRun,
+      windowsOwned: ownedLaunch,
+    }).then(
+      () => undefined,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    )
+    expect(refusal).toBeDefined()
+    if (process.platform === "win32") {
+      expect(refusal).toMatch(/refuses a run that also presents a disposable-ownership receipt/u)
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TERMINFO_DISPOSABLE_RECEIPT
+    else process.env.TERMINFO_DISPOSABLE_RECEIPT = previous
+  }
+})

@@ -124,6 +124,7 @@ import {
   type ProcessOwnerAssertion,
   type TerminalAppOwnerAssertion,
 } from "./owned-terminal.ts"
+import { parseWindowsOwnedLaunch, WINDOWS_OWNED_LAUNCH_ENV } from "./windows-owned-launch.ts"
 import { cmuxHistoryEvidence } from "./cmux-history-record.ts"
 import type { ConsoleCellRead } from "./windows-console-cells.ts"
 import { installWindowsInput, WINDOWS_INPUT_ENV } from "./windows-input.ts"
@@ -570,7 +571,7 @@ export function frameUnavailableCapture(): ProbeCapture {
   }
 }
 
-type OwnedTerminalKind = "linux" | "terminalApp" | "process" | "darwinHosted" | "windowsHosted"
+type OwnedTerminalKind = "linux" | "terminalApp" | "process" | "darwinHosted" | "windowsHosted" | "windowsOwned"
 
 /**
  * The arms that carry a Darwin owner claim: one launcher-asserted window, re-proved here before any row is
@@ -675,11 +676,14 @@ function ownedTerminalKind(input: {
   /** TERMINFO_DISPOSABLE_RECEIPT: the hosted-runner receipt, which now names TWO arms — Darwin's
    * four Mac apps and the one Windows app — so the platform, not the variable, picks the arm. */
   hostedReceipt: string | undefined
+  /** TERMINFO_OWNED_WINDOWS_LAUNCH: the executable the measurement launch started. The owned
+   * Windows arm's whole input; it reads no receipt. */
+  ownedWindowsLaunch: string | undefined
   terminalAppOwner: unknown
   processOwner: unknown
   platform: NodeJS.Platform
 }): OwnedTerminalKind | undefined {
-  const { clipboardReceipt, hostedReceipt, terminalAppOwner, processOwner, platform } = input
+  const { clipboardReceipt, hostedReceipt, ownedWindowsLaunch, terminalAppOwner, processOwner, platform } = input
   const claims = [terminalAppOwner, processOwner].filter(Boolean).length
   if (claims > 1) {
     throw new Error("Collection cannot have more than one owner claim")
@@ -690,11 +694,17 @@ function ownedTerminalKind(input: {
   if (claims > 0 && hostedReceipt && (platform === "darwin" || platform === "win32")) {
     throw new Error("Collection cannot have both a Darwin claim owner and a hosted-runner owner")
   }
+  // A run is hosted OR owned, never both: the receipt claims a disposable machine and the owned
+  // launch claims a real one, and one artifact cannot say both.
+  if (hostedReceipt && ownedWindowsLaunch) {
+    throw new Error("Collection cannot have both a hosted-runner receipt and an owned Windows launch")
+  }
   if (clipboardReceipt) return "linux"
   if (terminalAppOwner) return "terminalApp"
   if (processOwner) return "process"
   if (platform === "darwin" && hostedReceipt) return "darwinHosted"
   if (platform === "win32" && hostedReceipt) return "windowsHosted"
+  if (platform === "win32" && ownedWindowsLaunch) return "windowsOwned"
   return undefined
 }
 
@@ -824,6 +834,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
     const kind = ownedTerminalKind({
       clipboardReceipt,
       hostedReceipt,
+      ownedWindowsLaunch: process.env[WINDOWS_OWNED_LAUNCH_ENV],
       terminalAppOwner: options.terminalAppOwner,
       processOwner: options.processOwner,
       platform: process.platform,
@@ -833,13 +844,15 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         "Darwin capture directory requires a verified hosted-runner receipt, owned process or Terminal.app owner",
       )
     }
-    // A hosted capture is a runner-owned terminal and a Darwin owned-process capture is an app the
-    // owner proof verified; neither is a controlled Linux run, so neither can supply Linux runtime
-    // provenance. macOS names darwinHosted, process or terminalApp; Windows names windowsHosted.
+    // A hosted capture is a runner-owned terminal, an owned Windows capture is a terminal this
+    // launch started, and a Darwin owned-process capture is an app the owner proof verified; none is
+    // a controlled Linux run, so none can supply Linux runtime provenance. macOS names darwinHosted,
+    // process or terminalApp; Windows names windowsHosted or windowsOwned.
     const nonLinuxCapture =
       Boolean(captureDirectory) &&
       (kind === "darwinHosted" ||
         kind === "windowsHosted" ||
+        kind === "windowsOwned" ||
         (isDarwinClaimKind(kind) && process.platform === "darwin"))
     const provenancePath = process.env.TERMINFO_RUNTIME_PROVENANCE
     if ((captureDirectory || clipboardReceipt) && !provenancePath && !nonLinuxCapture) {
@@ -1376,6 +1389,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
               collectorLaunched:
                 kind === "darwinHosted" ||
                 kind === "windowsHosted" ||
+                kind === "windowsOwned" ||
                 // NOT terminalApp: that arm's value is unchanged by this head. The collector launches the
                 // process arm; Terminal.app is asserted, not launched, here (@cto fa402ac27).
                 (kind === "process" && process.platform === "darwin") ||
@@ -1514,6 +1528,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
                 collectorLaunched:
                   kind === "darwinHosted" ||
                   kind === "windowsHosted" ||
+                  kind === "windowsOwned" ||
                   (kind === "process" && process.platform === "darwin") ||
                   (process.platform === "linux" && kind === "linux"),
                 // Linux binds a resized window to the feature that requested the resize.
@@ -2009,16 +2024,34 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
               )
           viewportScroll = viewportScrollRoute(viewportKeys, installed)
         }
-      } else if (kind === "windowsHosted") {
-        if (!hostedReceipt) throw new Error("Owned Windows hosted terminal requires a github-hosted-runner receipt")
-        ownedTerminal = await createOwnedTerminal({
-          onRetained,
-          captureRunId,
-          out,
-          expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
-          windowsHosted: { receiptPath: hostedReceipt },
-        })
-        assertHostedIdentity(terminal.name, ownedTerminal, "Windows")
+      } else if (kind === "windowsHosted" || kind === "windowsOwned") {
+        // Both Windows arms install the same way; only the proof that built the owner differs.
+        if (kind === "windowsHosted") {
+          if (!hostedReceipt) throw new Error("Owned Windows hosted terminal requires a github-hosted-runner receipt")
+          ownedTerminal = await createOwnedTerminal({
+            onRetained,
+            captureRunId,
+            out,
+            expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
+            windowsHosted: { receiptPath: hostedReceipt },
+          })
+        } else {
+          const launch = parseWindowsOwnedLaunch(process.env[WINDOWS_OWNED_LAUNCH_ENV])
+          if (!launch) {
+            throw new Error(
+              `${WINDOWS_OWNED_LAUNCH_ENV} must name the absolute path of the executable the launch started; an owned run cannot fall back to an unowned one`,
+            )
+          }
+          ownedTerminal = await createOwnedTerminal({
+            onRetained,
+            captureRunId,
+            out,
+            expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
+            windowsOwned: { launch },
+          })
+        }
+        // The owned arm proved the launched image itself, so the subject it detected is that image.
+        if (kind === "windowsHosted") assertHostedIdentity(terminal.name, ownedTerminal, "Windows")
         if (ownedTerminal.hostedAppId === "alacritty") {
           // #39551 (@cto bc2cf99e): Alacritty on Windows exposes no UIA TextPattern or IPC cell reader;
           // wire its verified owned window into the ONE pixel-capture + calibrateRaster seam.
