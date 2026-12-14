@@ -1,0 +1,169 @@
+/**
+ * The fork's in-process test seam as an InputMechanism.
+ *
+ * Why this and not SendInput: the seam drives the app's REAL input handlers on its UI thread, with
+ * nothing focused and no OS input synthesized (windows/Ghostty/Testing/TestSeam.cs). The repo's rule
+ * against global input synthesis stands; this is the sanctioned route for an arm that owns the app.
+ *
+ * Wire: `\\.\pipe\wintty-test-seam-<32-hex token>`, one JSON object per line in, one per line out,
+ * `{"ok": true, ...}` or `{"ok": false, "error": "<reason>"}`. Two gates are the app's: the token in
+ * WINTTY_TEST_SEAM (a weak spelling gets no seam), and WINTTY_TEST_SEAM_INPUT=1 for the ops that
+ * make a live shell act.
+ */
+import { createConnection } from "node:net"
+import type { InputButton, InputMechanism, OwnedFrame } from "./input-fixture.ts"
+import { keysymForSeam } from "./windows-input.ts"
+import { loadWin32InputOs } from "./windows-user32.ts"
+
+const PIPE_PREFIX = "wintty-test-seam-"
+const SESSION_TOKEN = /^[0-9a-f]{32}$/u
+
+/** A refusal from the seam, or from this client before anything was sent. */
+export class SeamInputRefused extends Error {
+  override name = "SeamInputRefused"
+}
+
+export interface SeamInputOptions {
+  /** The app's WINTTY_TEST_SEAM session token. */
+  readonly token: string
+  /** Injection seam for tests: a connected duplex. Production connects to the named pipe. */
+  readonly connect?: (path: string) => Promise<NodeJS.ReadWriteStream>
+  /** Injection seam for tests: the layout's character scan. Production asks user32. */
+  readonly keyScan?: (char: string) => { vk: number; shiftState: number } | null
+}
+
+/** The token this run's app was launched with, or undefined when the seam is off. */
+export function seamTokenFromEnvironment(env: NodeJS.ProcessEnv): string | undefined {
+  const token = env.WINTTY_TEST_SEAM
+  if (token === undefined) return undefined
+  if (!SESSION_TOKEN.test(token)) {
+    throw new SeamInputRefused(
+      "WINTTY_TEST_SEAM must be a 32-character hex session token; the app refuses a weaker spelling",
+    )
+  }
+  return token
+}
+
+/** One line in, one line out, strictly one request at a time. */
+export function createSeamInputMechanism(options: SeamInputOptions): InputMechanism {
+  if (!SESSION_TOKEN.test(options.token)) {
+    throw new SeamInputRefused("the seam mechanism needs a 32-character hex session token")
+  }
+  const path = `\\\\.\\pipe\\${PIPE_PREFIX}${options.token}`
+  const connect =
+    options.connect ??
+    ((pipe: string): Promise<NodeJS.ReadWriteStream> => {
+      const { promise, resolve, reject } = Promise.withResolvers<NodeJS.ReadWriteStream>()
+      const socket = createConnection(pipe)
+      socket.once("connect", () => resolve(socket))
+      socket.once("error", reject)
+      return promise
+    })
+
+  let opened: Promise<NodeJS.ReadWriteStream> | undefined
+  let buffer = ""
+  let answer: ((line: string) => void) | undefined
+  let queue: Promise<unknown> = Promise.resolve()
+
+  async function ready(): Promise<NodeJS.ReadWriteStream> {
+    if (opened === undefined) {
+      opened = connect(path).then((stream) => {
+        stream.setEncoding("utf8")
+        stream.on("data", (chunk: string) => {
+          buffer += chunk
+          for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+            const line = buffer.slice(0, end)
+            buffer = buffer.slice(end + 1)
+            const settle = answer
+            answer = undefined
+            settle?.(line)
+          }
+        })
+        return stream
+      })
+    }
+    return opened
+  }
+
+  async function requestNow(op: string, args: Record<string, unknown>): Promise<void> {
+    const stream = await ready()
+    const line = `${JSON.stringify({ op, ...args })}\n`
+    const { promise: reply, resolve, reject } = Promise.withResolvers<string>()
+    answer = resolve
+    stream.once("error", reject)
+    stream.write(line)
+    const text = await reply
+    let parsed: { ok?: unknown; error?: unknown }
+    try {
+      parsed = JSON.parse(text) as { ok?: unknown; error?: unknown }
+    } catch {
+      throw new SeamInputRefused(`${op}: the seam answered non-JSON ${JSON.stringify(text.slice(0, 120))}`)
+    }
+    if (parsed.ok !== true) {
+      const reason = typeof parsed.error === "string" ? parsed.error : "refused"
+      throw new SeamInputRefused(`${op}: ${reason}`)
+    }
+  }
+
+  /** One group of requests that must not interleave with another group (a keystroke is a group). */
+  function sequence(run: () => Promise<void>): Promise<void> {
+    const result = queue.then(run)
+    queue = result.catch(() => undefined)
+    return result
+  }
+
+  async function sendMouse(action: "press" | "release", button: InputButton): Promise<void> {
+    if (button < 1 || button > 3) {
+      throw new SeamInputRefused(`the seam has no button ${button}: only the three real buttons press and release`)
+    }
+    await requestNow("mouse", { action, button })
+  }
+
+  return {
+    // Nothing needs focusing: the seam drives the active pane's own handlers on the UI thread.
+    async focus() {
+      await ready()
+    },
+    // The seam places the pointer at the active pane's centre and ignores requested coordinates, so
+    // the frame only has to admit the points the adapter bounds-checks.
+    async geometry(): Promise<OwnedFrame> {
+      return { x: 0, y: 0, width: 1_000_000, height: 1_000_000 }
+    },
+    async moveTo() {
+      await sequence(() => requestNow("mouse-pos", {}))
+    },
+    async click(button: InputButton) {
+      await sequence(async () => {
+        if (button === 4 || button === 5) {
+          await requestNow("scroll", { notches: button === 4 ? 1 : -1 })
+          return
+        }
+        await sendMouse("press", button)
+        await sendMouse("release", button)
+      })
+    },
+    async press(button: InputButton) {
+      await sequence(() => (button === 4 || button === 5 ? requestNow("scroll", { notches: button === 4 ? 1 : -1 }) : sendMouse("press", button)))
+    },
+    async release(button: InputButton) {
+      if (button === 4 || button === 5) return
+      await sequence(() => sendMouse("release", button))
+    },
+    async key(keys: string) {
+      const scan = options.keyScan ?? ((char: string) => loadWin32InputOs().keyScan(char))
+      const parsed = keysymForSeam(keys, { keyScan: scan })
+      await sequence(async () => {
+        for (const action of ["press", "release"] as const) {
+          await requestNow("terminal-key", {
+            vk: parsed.vk,
+            action,
+            ctrl: parsed.ctrl,
+            shift: parsed.shift,
+            alt: parsed.alt,
+            extended: parsed.extended,
+          })
+        }
+      })
+    },
+  }
+}

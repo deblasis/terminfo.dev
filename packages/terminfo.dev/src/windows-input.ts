@@ -168,12 +168,18 @@ const MODIFIERS: Readonly<Record<string, { vk: number; extended: boolean; shiftB
   cmd: { vk: VK_LWIN, extended: true, shiftBit: 0 },
 }
 
+/** One keysym after parsing: the modifier keys it names and the key itself. */
+interface ParsedKeysym {
+  readonly modifiers: readonly { vk: number; extended: boolean }[]
+  readonly key: { vk: number; extended: boolean }
+}
+
 /**
- * The SendInput records for one keysym: modifier presses, the key press and release, then the
- * modifier releases in reverse, so every press has its release in the same call. A character goes
- * through the layout's own VkKeyScan, and any shift state the layout needs joins the named modifiers.
+ * Parse one keysym into its modifier keys and the key itself. Shared by the SendInput mechanism
+ * (which turns the result into records) and the test-seam mechanism (which sends vk + booleans),
+ * so the two cannot disagree about what `ctrl+b` or `Prior` means.
  */
-export function keyEvents(keys: string, os: Pick<Win32InputOs, "keyScan" | "scanCode">): Win32InputEvent[] {
+function parseKeysymParts(keys: string, os: Pick<Win32InputOs, "keyScan">): ParsedKeysym {
   // "+" alone, or last after a modifier ("ctrl++"), is the plus character itself.
   const plus = keys === "+" || keys.endsWith("++")
   const parts = plus ? (keys === "+" ? [] : keys.slice(0, -2).split("+")) : keys.split("+")
@@ -214,6 +220,32 @@ export function keyEvents(keys: string, os: Pick<Win32InputOs, "keyScan" | "scan
     }
     key = { vk: scan.vk, extended: false }
   }
+  return { modifiers, key }
+}
+
+/**
+ * One keysym in the test seam's spelling: a virtual key with the modifiers as booleans. The seam
+ * holds no keys down, so modifiers travel beside the key rather than as presses.
+ */
+export function keysymForSeam(
+  keys: string,
+  os: Pick<Win32InputOs, "keyScan">,
+): { vk: number; extended: boolean; ctrl: boolean; shift: boolean; alt: boolean } {
+  const { modifiers, key } = parseKeysymParts(keys, os)
+  const has = (vk: number) => modifiers.some((modifier) => modifier.vk === vk)
+  if (has(VK_LWIN)) {
+    throw new WindowsInputRefused(`Windows key ${JSON.stringify(keys)}: the test seam cannot hold the Windows key`)
+  }
+  return { vk: key.vk, extended: key.extended, ctrl: has(VK_CONTROL), shift: has(VK_SHIFT), alt: has(VK_MENU) }
+}
+
+/**
+ * The SendInput records for one keysym: modifier presses, the key press and release, then the
+ * modifier releases in reverse, so every press has its release in the same call. A character goes
+ * through the layout's own VkKeyScan, and any shift state the layout needs joins the named modifiers.
+ */
+export function keyEvents(keys: string, os: Pick<Win32InputOs, "keyScan" | "scanCode">): Win32InputEvent[] {
+  const { modifiers, key } = parseKeysymParts(keys, os)
   const record = (entry: { vk: number; extended: boolean }, up: boolean): Win32InputEvent => ({
     kind: "key",
     vk: entry.vk,

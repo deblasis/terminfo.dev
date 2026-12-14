@@ -1,0 +1,92 @@
+/**
+ * @failure The seam client sends a different op or key than the probe asked for, or hides a refusal.
+ * @level l1
+ * @consumer serve.ts's owned Wintty input fixture, which hands this mechanism to every input row.
+ * @testonly none
+ */
+import { EventEmitter } from "node:events"
+import { expect, test } from "vitest"
+import { createSeamInputMechanism, SeamInputRefused, seamTokenFromEnvironment } from "./windows-seam-input.ts"
+
+const TOKEN = "0123456789abcdef0123456789abcdef"
+
+/** A duplex that answers each line the way the seam does, and records what was sent. */
+class FakePipe extends EventEmitter {
+  readonly lines: string[] = []
+  /** Per-op answers, for the refusal cases. */
+  readonly answers = new Map<string, { ok: boolean; error?: string }>()
+
+  setEncoding(): void {}
+
+  write(line: string): boolean {
+    this.lines.push(line)
+    const request = JSON.parse(line) as { op: string }
+    const answer = this.answers.get(request.op) ?? { ok: true }
+    queueMicrotask(() => this.emit("data", `${JSON.stringify({ op: request.op, ...answer })}\n`))
+    return true
+  }
+}
+
+const scan = (char: string) => {
+  if (/^[a-z]$/u.test(char)) return { vk: char.toUpperCase().charCodeAt(0), shiftState: 0 }
+  if (/^[A-Z]$/u.test(char)) return { vk: char.charCodeAt(0), shiftState: 1 }
+  if (char === "[") return { vk: 0xdb, shiftState: 0 }
+  return null
+}
+
+function mechanism(pipe: FakePipe) {
+  return createSeamInputMechanism({ token: TOKEN, connect: async () => pipe as never, keyScan: scan })
+}
+
+test("a weak token is refused before anything connects", () => {
+  expect(() => createSeamInputMechanism({ token: "1", connect: async () => new FakePipe() as never })).toThrow(
+    SeamInputRefused,
+  )
+  expect(() => seamTokenFromEnvironment({ WINTTY_TEST_SEAM: "1" })).toThrow(SeamInputRefused)
+  expect(seamTokenFromEnvironment({})).toBeUndefined()
+})
+
+test("a keysym is one press and one release, with the modifiers beside the key", async () => {
+  const pipe = new FakePipe()
+  await mechanism(pipe).key("ctrl+b")
+  const sent = pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)
+  expect(sent).toEqual([
+    { op: "terminal-key", vk: 0x42, action: "press", ctrl: true, shift: false, alt: false, extended: false },
+    { op: "terminal-key", vk: 0x42, action: "release", ctrl: true, shift: false, alt: false, extended: false },
+  ])
+})
+
+test("a click is a press and a release; wheel 4 and 5 are scroll notches", async () => {
+  const pipe = new FakePipe()
+  const seam = mechanism(pipe)
+  await seam.click(1)
+  await seam.click(4)
+  await seam.click(5)
+  expect(pipe.lines.map((line) => JSON.parse(line).op)).toEqual(["mouse", "mouse", "scroll", "scroll"])
+  expect(JSON.parse(pipe.lines[0] ?? "{}").action).toBe("press")
+  expect(JSON.parse(pipe.lines[1] ?? "{}").action).toBe("release")
+  expect(JSON.parse(pipe.lines[2] ?? "{}").notches).toBe(1)
+  expect(JSON.parse(pipe.lines[3] ?? "{}").notches).toBe(-1)
+})
+
+test("a middle click is a real button; a button the seam lacks refuses by name", async () => {
+  const pipe = new FakePipe()
+  await mechanism(pipe).click(2)
+  expect(JSON.parse(pipe.lines[0] ?? "{}").button).toBe(2)
+  const untouched = new FakePipe()
+  await expect(mechanism(untouched).click(9)).rejects.toThrow(/no button 9/u)
+  expect(untouched.lines).toEqual([])
+})
+
+test("the seam's refusal reaches the caller with its reason", async () => {
+  const pipe = new FakePipe()
+  pipe.answers.set("terminal-key", { ok: false, error: "send-text is off" })
+  await expect(mechanism(pipe).key("a")).rejects.toThrow(/terminal-key: send-text is off/u)
+})
+
+test("requests are serialized: two keys do not interleave their lines", async () => {
+  const pipe = new FakePipe()
+  const seam = mechanism(pipe)
+  await Promise.all([seam.key("a"), seam.key("b")])
+  expect(pipe.lines.map((line) => JSON.parse(line).vk)).toEqual([0x41, 0x41, 0x42, 0x42])
+})
