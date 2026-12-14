@@ -28,7 +28,17 @@ test("a plain letter is the same virtual key in both spellings", () => {
 })
 
 test("ctrl+b is ctrl plus B in both, and the records show ctrl down, b down, b up, ctrl up", () => {
-  expect(keysymForSeam("ctrl+b", os)).toEqual({ vk: 0x42, extended: false, ctrl: true, shift: false, alt: false, unshifted: "b" })
+  // A ctrl chord carries the WM_CHAR control byte, not the letter: that byte is what dispatches
+  // the buffered press in the app (windowsCtrlLetter recovers the letter from it).
+  expect(keysymForSeam("ctrl+b", os)).toEqual({
+    vk: 0x42,
+    extended: false,
+    ctrl: true,
+    shift: false,
+    alt: false,
+    unshifted: "b",
+    text: "\x02",
+  })
   expect(keyEvents("ctrl+b", os).map((event) => [event.vk, event.flags ?? 0])).toEqual([
     [0x11, 0],
     [0x42, 0],

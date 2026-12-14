@@ -113,8 +113,12 @@ const INTEGRITY_NAMES: Readonly<Record<number, string>> = {
   0x4000: "system",
 }
 
-/** X keysym names the probes send, as Windows virtual keys; `extended` sets KEYEVENTF_EXTENDEDKEY. */
-const NAMED_KEYS: Readonly<Record<string, { vk: number; extended: boolean }>> = {
+/**
+ * X keysym names the probes send, as Windows virtual keys; `extended` sets KEYEVENTF_EXTENDEDKEY.
+ * `text` is the character a named key produces, when it produces one: a keypad key needs it to
+ * reach a shell at all (the test seam's key event buffers until its text arrives).
+ */
+const NAMED_KEYS: Readonly<Record<string, { vk: number; extended: boolean; text?: string }>> = {
   Return: { vk: 0x0d, extended: false },
   Tab: { vk: 0x09, extended: false },
   space: { vk: 0x20, extended: false },
@@ -133,10 +137,10 @@ const NAMED_KEYS: Readonly<Record<string, { vk: number; extended: boolean }>> = 
   Page_Up: { vk: 0x21, extended: true },
   Next: { vk: 0x22, extended: true },
   Page_Down: { vk: 0x22, extended: true },
-  KP_Add: { vk: 0x6b, extended: false },
-  KP_Subtract: { vk: 0x6d, extended: false },
-  KP_Multiply: { vk: 0x6a, extended: false },
-  KP_Divide: { vk: 0x6f, extended: true },
+  KP_Add: { vk: 0x6b, extended: false, text: "+" },
+  KP_Subtract: { vk: 0x6d, extended: false, text: "-" },
+  KP_Multiply: { vk: 0x6a, extended: false, text: "*" },
+  KP_Divide: { vk: 0x6f, extended: true, text: "/" },
   KP_Enter: { vk: 0x0d, extended: true },
 }
 
@@ -201,6 +205,7 @@ function parseKeysymParts(keys: string, os: Pick<Win32InputOs, "keyScan">): Pars
   const named = NAMED_KEYS[name]
   if (named) {
     key = named
+    text = named.text
   } else if (name.startsWith("code:")) {
     throw new WindowsInputRefused(
       `Windows key ${JSON.stringify(keys)}: code: names a macOS virtual keycode, which has no Windows meaning`,
@@ -263,7 +268,18 @@ export function keysymForSeam(
     shift: has(VK_SHIFT),
     alt,
     ...(unshifted === undefined ? {} : { unshifted }),
-    ...(text === undefined || ctrl || alt ? {} : { text }),
+    // The character a real WM_CHAR delivers for this key. A ctrl chord on an ASCII letter
+    // produces the control byte (letter & 0x1F), which is what lets the buffered press be
+    // dispatched; an alt chord produces none the app forwards, so it stays absent.
+    ...(text === undefined
+      ? {}
+      : alt
+        ? {}
+        : ctrl && unshifted !== undefined && /[a-z]/u.test(unshifted)
+          ? { text: String.fromCharCode(unshifted.charCodeAt(0) & 0x1f) }
+          : ctrl
+            ? {}
+            : { text }),
   }
 }
 

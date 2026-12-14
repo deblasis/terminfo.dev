@@ -56,13 +56,23 @@ test("a plain character is a press carrying the text, then a release without it"
   ])
 })
 
-test("a ctrl chord carries no text: the key event is the whole message", async () => {
+test("a ctrl chord carries the WM_CHAR control byte, so the buffered press is dispatched", async () => {
+  // libghostty buffers a press until its text arrives, and a real ctrl+i arrives as the key I
+  // with ctrl held plus the control byte 0x09; windowsCtrlLetter then recovers the letter.
   const pipe = new FakePipe()
   await mechanism(pipe).key("ctrl+i")
   const sent = pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)
-  expect(sent[0]).toMatchObject({ vk: 0x49, action: "press", ctrl: true, unshifted: 0x69 })
-  // The chord carries no typed text: the key event alone is the whole message.
-  expect(sent[0]?.char).toBeUndefined()
+  expect(sent[0]).toMatchObject({ vk: 0x49, action: "press", ctrl: true, unshifted: 0x69, char: "\t" })
+  expect(sent[1]).toMatchObject({ vk: 0x49, action: "release", ctrl: true })
+  expect(sent[1]?.char).toBeUndefined()
+})
+
+test("a keypad key carries the character it produces", async () => {
+  const pipe = new FakePipe()
+  await mechanism(pipe).key("KP_Add")
+  const sent = pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)
+  expect(sent[0]).toMatchObject({ vk: 0x6b, action: "press", char: "+" })
+  expect(sent[0]?.unshifted).toBe(0x2b)
 })
 
 test("a drag moves the pointer between press and release", async () => {
