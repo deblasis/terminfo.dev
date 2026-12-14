@@ -161,9 +161,10 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
             shift: parsed.shift,
             alt: parsed.alt,
             extended: parsed.extended,
-            // The seam's key op sends the key event; a printable character also needs the text
-            // event, or a shell receives the key and no character (measured: "plain a did not reach
-            // the app"). Only the press carries it, and only when no chord turns it into a key.
+            // One keystroke carries the key AND the character it produces; libghostty's encoder
+            // then decides text-or-report per mode (modifyOtherKeys, DECKPAM). The key's own
+            // character travels on both halves, the typed text on the press only.
+            ...(parsed.unshifted === undefined ? {} : { unshifted: parsed.unshifted.codePointAt(0) }),
             ...(action === "press" && parsed.text !== undefined ? { char: parsed.text } : {}),
           })
         }

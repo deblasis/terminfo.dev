@@ -24,11 +24,11 @@ const os = {
 
 test("a plain letter is the same virtual key in both spellings", () => {
   expect(keysymForSeam("a", os).vk).toBe(keyEvents("a", os)[0]?.vk)
-  expect(keysymForSeam("a", os)).toEqual({ vk: 0x41, extended: false, ctrl: false, shift: false, alt: false, text: "a" })
+  expect(keysymForSeam("a", os)).toEqual({ vk: 0x41, extended: false, ctrl: false, shift: false, alt: false, unshifted: "a", text: "a" })
 })
 
 test("ctrl+b is ctrl plus B in both, and the records show ctrl down, b down, b up, ctrl up", () => {
-  expect(keysymForSeam("ctrl+b", os)).toEqual({ vk: 0x42, extended: false, ctrl: true, shift: false, alt: false })
+  expect(keysymForSeam("ctrl+b", os)).toEqual({ vk: 0x42, extended: false, ctrl: true, shift: false, alt: false, unshifted: "b" })
   expect(keyEvents("ctrl+b", os).map((event) => [event.vk, event.flags ?? 0])).toEqual([
     [0x11, 0],
     [0x42, 0],
@@ -43,11 +43,11 @@ test("a named key keeps its extended flag", () => {
 })
 
 test("a named character goes through the layout", () => {
-  expect(keysymForSeam("bracketleft", os)).toEqual({ vk: 0xdb, extended: false, ctrl: false, shift: false, alt: false, text: "[" })
+  expect(keysymForSeam("bracketleft", os)).toEqual({ vk: 0xdb, extended: false, ctrl: false, shift: false, alt: false, unshifted: "[", text: "[" })
 })
 
 test("a capital's layout shift becomes the shift modifier", () => {
-  expect(keysymForSeam("A", os)).toEqual({ vk: 0x41, extended: false, ctrl: false, shift: true, alt: false, text: "A" })
+  expect(keysymForSeam("A", os)).toEqual({ vk: 0x41, extended: false, ctrl: false, shift: true, alt: false, unshifted: "a", text: "A" })
   expect(keyEvents("A", os).map((event) => event.vk)).toEqual([0x10, 0x41, 0x41, 0x10])
 })
 

@@ -234,7 +234,17 @@ function parseKeysymParts(keys: string, os: Pick<Win32InputOs, "keyScan">): Pars
 export function keysymForSeam(
   keys: string,
   os: Pick<Win32InputOs, "keyScan">,
-): { vk: number; extended: boolean; ctrl: boolean; shift: boolean; alt: boolean; text?: string } {
+): {
+  vk: number
+  extended: boolean
+  ctrl: boolean
+  shift: boolean
+  alt: boolean
+  /** The key's own character, even under a chord: ctrl+i is the key I with ctrl held. */
+  unshifted?: string
+  /** The text the key types; absent when a control/alt chord turns it into a key event. */
+  text?: string
+} {
   const { modifiers, key, text } = parseKeysymParts(keys, os)
   const has = (vk: number) => modifiers.some((modifier) => modifier.vk === vk)
   if (has(VK_LWIN)) {
@@ -242,13 +252,17 @@ export function keysymForSeam(
   }
   const ctrl = has(VK_CONTROL)
   const alt = has(VK_MENU)
+  // The key's own character is the typed one without its case: for a letter that is the
+  // lowercase form. A shifted symbol's unshifted form needs the layout's other case, which
+  // VkKeyScan does not name, so the typed character stands in and the limit is stated here.
+  const unshifted = text === undefined ? undefined : text.toLocaleLowerCase("en-US")
   return {
     vk: key.vk,
     extended: key.extended,
     ctrl,
     shift: has(VK_SHIFT),
     alt,
-    // A character reaches a shell as text only when no control/alt chord turns it into a key event.
+    ...(unshifted === undefined ? {} : { unshifted }),
     ...(text === undefined || ctrl || alt ? {} : { text }),
   }
 }

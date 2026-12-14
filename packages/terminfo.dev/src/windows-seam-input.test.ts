@@ -51,8 +51,8 @@ test("a plain character is a press carrying the text, then a release without it"
   await mechanism(pipe).key("a")
   const sent = pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)
   expect(sent).toEqual([
-    { op: "terminal-key", vk: 0x41, action: "press", ctrl: false, shift: false, alt: false, extended: false, char: "a" },
-    { op: "terminal-key", vk: 0x41, action: "release", ctrl: false, shift: false, alt: false, extended: false },
+    { op: "terminal-key", vk: 0x41, action: "press", ctrl: false, shift: false, alt: false, extended: false, unshifted: 0x61, char: "a" },
+    { op: "terminal-key", vk: 0x41, action: "release", ctrl: false, shift: false, alt: false, extended: false, unshifted: 0x61 },
   ])
 })
 
@@ -60,7 +60,8 @@ test("a ctrl chord carries no text: the key event is the whole message", async (
   const pipe = new FakePipe()
   await mechanism(pipe).key("ctrl+i")
   const sent = pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)
-  expect(sent[0]).toMatchObject({ vk: 0x49, action: "press", ctrl: true })
+  expect(sent[0]).toMatchObject({ vk: 0x49, action: "press", ctrl: true, unshifted: 0x69 })
+  // The chord carries no typed text: the key event alone is the whole message.
   expect(sent[0]?.char).toBeUndefined()
 })
 
