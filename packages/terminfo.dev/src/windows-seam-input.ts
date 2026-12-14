@@ -79,6 +79,13 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
             settle?.(line)
           }
         })
+        // One listener for the connection's life. A listener per request is never consumed on a
+        // socket that does not error, and they accumulate until the emitter warns.
+        stream.on("error", (error: Error) => {
+          const settle = answer
+          answer = undefined
+          settle?.(JSON.stringify({ ok: false, op: "connection", error: error.message }))
+        })
         return stream
       })
     }
@@ -88,9 +95,8 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
   async function requestNow(op: string, args: Record<string, unknown>): Promise<void> {
     const stream = await ready()
     const line = `${JSON.stringify({ op, ...args })}\n`
-    const { promise: reply, resolve, reject } = Promise.withResolvers<string>()
+    const { promise: reply, resolve } = Promise.withResolvers<string>()
     answer = resolve
-    stream.once("error", reject)
     stream.write(line)
     const text = await reply
     let parsed: { ok?: unknown; error?: unknown }
