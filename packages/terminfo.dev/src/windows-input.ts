@@ -172,6 +172,8 @@ const MODIFIERS: Readonly<Record<string, { vk: number; extended: boolean; shiftB
 interface ParsedKeysym {
   readonly modifiers: readonly { vk: number; extended: boolean }[]
   readonly key: { vk: number; extended: boolean }
+  /** The printable character the keysym names, when it names one. Named keys have none. */
+  readonly text?: string
 }
 
 /**
@@ -195,6 +197,7 @@ function parseKeysymParts(keys: string, os: Pick<Win32InputOs, "keyScan">): Pars
     add(modifier)
   }
   let key: { vk: number; extended: boolean }
+  let text: string | undefined
   const named = NAMED_KEYS[name]
   if (named) {
     key = named
@@ -219,8 +222,9 @@ function parseKeysymParts(keys: string, os: Pick<Win32InputOs, "keyScan">): Pars
       if (modifier.shiftBit !== 0 && (scan.shiftState & modifier.shiftBit) !== 0) add(modifier)
     }
     key = { vk: scan.vk, extended: false }
+    text = character
   }
-  return { modifiers, key }
+  return { modifiers, key, ...(text === undefined ? {} : { text }) }
 }
 
 /**
@@ -230,13 +234,23 @@ function parseKeysymParts(keys: string, os: Pick<Win32InputOs, "keyScan">): Pars
 export function keysymForSeam(
   keys: string,
   os: Pick<Win32InputOs, "keyScan">,
-): { vk: number; extended: boolean; ctrl: boolean; shift: boolean; alt: boolean } {
-  const { modifiers, key } = parseKeysymParts(keys, os)
+): { vk: number; extended: boolean; ctrl: boolean; shift: boolean; alt: boolean; text?: string } {
+  const { modifiers, key, text } = parseKeysymParts(keys, os)
   const has = (vk: number) => modifiers.some((modifier) => modifier.vk === vk)
   if (has(VK_LWIN)) {
     throw new WindowsInputRefused(`Windows key ${JSON.stringify(keys)}: the test seam cannot hold the Windows key`)
   }
-  return { vk: key.vk, extended: key.extended, ctrl: has(VK_CONTROL), shift: has(VK_SHIFT), alt: has(VK_MENU) }
+  const ctrl = has(VK_CONTROL)
+  const alt = has(VK_MENU)
+  return {
+    vk: key.vk,
+    extended: key.extended,
+    ctrl,
+    shift: has(VK_SHIFT),
+    alt,
+    // A character reaches a shell as text only when no control/alt chord turns it into a key event.
+    ...(text === undefined || ctrl || alt ? {} : { text }),
+  }
 }
 
 /**

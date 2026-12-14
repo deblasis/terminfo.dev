@@ -129,8 +129,8 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
     async geometry(): Promise<OwnedFrame> {
       return { x: 0, y: 0, width: 1_000_000, height: 1_000_000 }
     },
-    async moveTo() {
-      await sequence(() => requestNow("mouse-pos", {}))
+    async moveTo(x: number, y: number) {
+      await sequence(() => requestNow("mouse-pos", { x, y }))
     },
     async click(button: InputButton) {
       await sequence(async () => {
@@ -161,6 +161,10 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
             shift: parsed.shift,
             alt: parsed.alt,
             extended: parsed.extended,
+            // The seam's key op sends the key event; a printable character also needs the text
+            // event, or a shell receives the key and no character (measured: "plain a did not reach
+            // the app"). Only the press carries it, and only when no chord turns it into a key.
+            ...(action === "press" && parsed.text !== undefined ? { char: parsed.text } : {}),
           })
         }
       })

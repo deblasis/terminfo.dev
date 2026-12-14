@@ -46,14 +46,33 @@ test("a weak token is refused before anything connects", () => {
   expect(seamTokenFromEnvironment({})).toBeUndefined()
 })
 
-test("a keysym is one press and one release, with the modifiers beside the key", async () => {
+test("a plain character is a press carrying the text, then a release without it", async () => {
   const pipe = new FakePipe()
-  await mechanism(pipe).key("ctrl+b")
+  await mechanism(pipe).key("a")
   const sent = pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)
   expect(sent).toEqual([
-    { op: "terminal-key", vk: 0x42, action: "press", ctrl: true, shift: false, alt: false, extended: false },
-    { op: "terminal-key", vk: 0x42, action: "release", ctrl: true, shift: false, alt: false, extended: false },
+    { op: "terminal-key", vk: 0x41, action: "press", ctrl: false, shift: false, alt: false, extended: false, char: "a" },
+    { op: "terminal-key", vk: 0x41, action: "release", ctrl: false, shift: false, alt: false, extended: false },
   ])
+})
+
+test("a ctrl chord carries no text: the key event is the whole message", async () => {
+  const pipe = new FakePipe()
+  await mechanism(pipe).key("ctrl+i")
+  const sent = pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)
+  expect(sent[0]).toMatchObject({ vk: 0x49, action: "press", ctrl: true })
+  expect(sent[0]?.char).toBeUndefined()
+})
+
+test("a drag moves the pointer between press and release", async () => {
+  const pipe = new FakePipe()
+  const seam = mechanism(pipe)
+  await seam.press(1)
+  await seam.moveTo(450, 300)
+  await seam.release(1)
+  const sent = pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)
+  expect(sent.map((line) => line.op)).toEqual(["mouse", "mouse-pos", "mouse"])
+  expect(sent[1]).toMatchObject({ x: 450, y: 300 })
 })
 
 test("a click is a press and a release; wheel 4 and 5 are scroll notches", async () => {
