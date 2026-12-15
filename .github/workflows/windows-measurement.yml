@@ -515,7 +515,9 @@ jobs:
           node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" emit "$OUT/job-start.json" "$OUT/host-measured.json"
           touch "$OUT/collector-ready"
 
-          for attempt in {1..900}; do
+          # The Wintty pixel route plus its seam-driven input rows measured 473 s of collection; the
+          # waiter must outlast that, and the job's own bound (25 min) still caps it.
+          for attempt in {1..1200}; do
             if [ -f "$OUT/collector-exit" ]; then
               status="$(cat "$OUT/collector-exit" | tr -d '\r\n ')"
               test "$status" = 0 || { echo "$APP_ID collector failed ($status); see collector.log artifact" >&2; exit 1; }
@@ -524,7 +526,7 @@ jobs:
             fi
             sleep 1
           done
-          echo "$APP_ID collector did not finish within 900 seconds; see launcher/collector artifacts" >&2
+          echo "$APP_ID collector did not finish within 1200 seconds; see launcher/collector artifacts" >&2
           # A still-running pane holds collector.log/draft open and breaks the artifact zip; stop
           # Wintty so the always-run upload can capture what the run reached.
           if [[ "$APP_ID" == wintty ]]; then
