@@ -689,8 +689,9 @@ export async function queryWithSentinel(
   sequence: string,
   responsePattern: RegExp,
   timeoutMs = 2000,
+  sentinelFirst = false,
 ): Promise<string[] | null> {
-  const outcome = await queryWithSentinelOutcome(sequence, responsePattern, timeoutMs)
+  const outcome = await queryWithSentinelOutcome(sequence, responsePattern, timeoutMs, undefined, sentinelFirst)
   return outcome.match
 }
 
@@ -698,7 +699,21 @@ export async function queryWithSentinel(
  * Query cursor position via DSR 6 (Device Status Report).
  * Returns [row, col] (1-based) or null if no response.
  */
-export async function queryCursorPosition(): Promise<[number, number] | null> {
+export async function queryCursorPosition(sentinelFirst = false): Promise<[number, number] | null> {
+  if (sentinelFirst) {
+    const outcome = await queryWithSentinelOutcome(
+      "\x1b[6n",
+      /\x1b\[([1-9]\d*);([1-9]\d*)R/,
+      1000,
+      undefined,
+      true,
+    )
+    if (outcome.reason !== "reply" || !outcome.match) return null
+    const row = Number(outcome.match[1])
+    const col = Number(outcome.match[2])
+    if (!Number.isSafeInteger(row) || !Number.isSafeInteger(col)) return null
+    return [row, col]
+  }
   const match = await query("\x1b[6n", /\x1b\[(\d+);(\d+)R/)
   if (!match?.[1] || !match[2]) return null
   return [parseInt(match[1], 10), parseInt(match[2], 10)]
@@ -712,33 +727,33 @@ export async function queryCursorPosition(): Promise<[number, number] | null> {
  * between, reads the same cell: a stale or overtaking reply disagrees there and is refused, and the trailing control
  * still proves the transport moved afterwards.
  */
-export async function measureRenderedWidth(text: string): Promise<RenderedWidthResult> {
+export async function measureRenderedWidth(text: string, sentinelFirst = false): Promise<RenderedWidthResult> {
   return withTTYOperation(async () => {
     writeTTY("\x1b7")
     try {
       writeTTY("\x1b[2;1H")
-      const secondRow = await queryCursorPosition()
+      const secondRow = await queryCursorPosition(sentinelFirst)
       if (!secondRow) return { kind: "no-reply", step: "origin" }
       if (secondRow[0] !== 2 || secondRow[1] !== 1) {
         return { kind: "control-mismatch", step: "origin", observed: { row: secondRow[0], col: secondRow[1] } }
       }
 
       writeTTY("\x1b[1;1HA")
-      const ascii = await queryCursorPosition()
+      const ascii = await queryCursorPosition(sentinelFirst)
       if (!ascii) return { kind: "no-reply", step: "ascii" }
       if (ascii[0] !== 1 || ascii[1] !== 2) {
         return { kind: "control-mismatch", step: "ascii", observed: { row: ascii[0], col: ascii[1] } }
       }
 
       writeTTY("\x1b[1;1H" + text)
-      const pos = await queryCursorPosition()
+      const pos = await queryCursorPosition(sentinelFirst)
       if (!pos) return { kind: "no-reply", step: "sample" }
       if (pos[0] > 1) return { kind: "wrapped", observed: { row: pos[0], col: pos[1] } }
       if (pos[0] !== 1 || !Number.isSafeInteger(pos[1]) || pos[1] < 1) {
         return { kind: "control-mismatch", step: "sample", observed: { row: pos[0], col: pos[1] } }
       }
       if (pos[1] === 1) {
-        const settled = await queryCursorPosition()
+        const settled = await queryCursorPosition(sentinelFirst)
         if (!settled) return { kind: "no-reply", step: "sample" }
         if (settled[0] !== 1 || settled[1] !== 1) {
           return { kind: "control-mismatch", step: "sample", observed: { row: settled[0], col: settled[1] } }
@@ -746,7 +761,7 @@ export async function measureRenderedWidth(text: string): Promise<RenderedWidthR
       }
 
       writeTTY("A")
-      const next = await queryCursorPosition()
+      const next = await queryCursorPosition(sentinelFirst)
       if (!next) return { kind: "no-reply", step: "trailing" }
       if (next[0] > 1) return { kind: "wrapped", observed: { row: next[0], col: next[1] } }
       if (next[0] !== 1 || next[1] !== pos[1] + 1) {
@@ -837,8 +852,11 @@ export async function measureUtf8Decoding(): Promise<Utf8DecodingReading> {
  * Uses DA1 sentinel for fast negative detection.
  * Returns "set", "reset", "unknown", or null (no response).
  */
-export async function queryMode(modeNumber: number): Promise<"set" | "reset" | "unknown" | null> {
-  const match = await queryWithSentinel(`\x1b[?${modeNumber}$p`, decrpmReplyPattern(modeNumber))
+export async function queryMode(
+  modeNumber: number,
+  sentinelFirst = false,
+): Promise<"set" | "reset" | "unknown" | null> {
+  const match = await queryWithSentinel(`\x1b[?${modeNumber}$p`, decrpmReplyPattern(modeNumber), 2000, sentinelFirst)
   if (!match) return null
   return decrpmStatus(match[1])
 }

@@ -173,25 +173,11 @@ export function createTermProbeSource({
     async queryCursorPosition() {
       // A row's cursor-position query needs the DA1 sentinel like its other probes: without it the
       // artifact cannot credit the reply to the terminal rather than the console host.
-      if (process.env.TERMINFO_SENTINEL_FIRST === "1") {
-        const outcome = await queryWithSentinelOutcome(
-          "\x1b[6n",
-          /\x1b\[([1-9]\d*);([1-9]\d*)R/,
-          1000,
-          undefined,
-          true,
-        )
-        if (outcome.reason !== "reply" || !outcome.match) return null
-        const row = Number(outcome.match[1])
-        const col = Number(outcome.match[2])
-        if (!Number.isSafeInteger(row) || !Number.isSafeInteger(col)) return null
-        return { row, col }
-      }
-      const result = await queryCursorPosition()
+      const result = await queryCursorPosition(process.env.TERMINFO_SENTINEL_FIRST === "1")
       if (!result) return null
       return { row: result[0], col: result[1] }
     },
-    measureRenderedWidth,
+    measureRenderedWidth: (text) => measureRenderedWidth(text, process.env.TERMINFO_SENTINEL_FIRST === "1"),
     query,
     queryOutcome,
     queryWithSentinel,
@@ -199,7 +185,7 @@ export function createTermProbeSource({
     // sentinel-first read waits its grace window every time and the calibration has a fixed budget.
     queryWithSentinelOutcome: (sequence, pattern, timeoutMs) =>
       queryWithSentinelOutcome(sequence, pattern, timeoutMs, undefined, process.env.TERMINFO_SENTINEL_FIRST === "1"),
-    queryMode,
+    queryMode: (modeNumber) => queryMode(modeNumber, process.env.TERMINFO_SENTINEL_FIRST === "1"),
     readInput: (pattern, timeoutMs = 1000, inject) => readResponse(pattern, timeoutMs, inject),
     readInjected: (pattern, timeoutMs, inject) => readInjectedOutcome(pattern, timeoutMs, inject),
     get cols() {
