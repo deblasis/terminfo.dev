@@ -2108,16 +2108,11 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         }
         const windowsInput = await installWindowsHostedInput(ownedTerminal)
         if (windowsInput) input = windowsInput
-        // An owned or hosted Wintty arm can drive the app's own test seam: keys, clicks and the wheel
-        // through the real handlers, nothing focused, no OS input synthesized. Off unless the
-        // launcher armed the seam with a session token; the app refuses a weak one and gates the ops
-        // on the same input flag. A connect that fails surfaces as the probe's own refusal, never a
-        // silent pass.
-        if (
-          (kind === "windowsOwned" || kind === "windowsHosted") &&
-          ownedTerminal.hostedAppId === "wintty" &&
-          input === undefined
-        ) {
+        // The owned Wintty arm can drive the app's own test seam: keys, clicks and the wheel through
+        // the real handlers, nothing focused, no OS input synthesized. Off unless the launcher armed
+        // the seam with a session token; the app refuses a weak one and gates the ops on the same
+        // input flag. A connect that fails surfaces as the probe's own refusal, never a silent pass.
+        if (kind === "windowsOwned" && ownedTerminal.hostedAppId === "wintty" && input === undefined) {
           const token = seamTokenFromEnvironment(process.env)
           if (token !== undefined) {
             input = createInjectedInput(createSeamInputMechanism({ token }), "test seam")
