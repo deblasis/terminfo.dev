@@ -171,6 +171,22 @@ export function createTermProbeSource({
       writeTTY(text)
     },
     async queryCursorPosition() {
+      // A row's cursor-position query needs the DA1 sentinel like its other probes: without it the
+      // artifact cannot credit the reply to the terminal rather than the console host.
+      if (process.env.TERMINFO_SENTINEL_FIRST === "1") {
+        const outcome = await queryWithSentinelOutcome(
+          "\x1b[6n",
+          /\x1b\[([1-9]\d*);([1-9]\d*)R/,
+          1000,
+          undefined,
+          true,
+        )
+        if (outcome.reason !== "reply" || !outcome.match) return null
+        const row = Number(outcome.match[1])
+        const col = Number(outcome.match[2])
+        if (!Number.isSafeInteger(row) || !Number.isSafeInteger(col)) return null
+        return { row, col }
+      }
       const result = await queryCursorPosition()
       if (!result) return null
       return { row: result[0], col: result[1] }
