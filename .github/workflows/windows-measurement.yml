@@ -28,6 +28,11 @@ on:
         type: boolean
         required: false
         default: false
+      trace_write_cell:
+        description: "Diagnostic: a 'row;col' CUP address whose writes the collector logs with a stack (TERMINFO_TRACE_WRITE_CELL); empty is off"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -308,9 +313,12 @@ jobs:
           APP_ID: ${{ matrix.id }}
           WINDOWS_INPUT: ${{ inputs.windows_input }}
           WINTTY_SEAM: ${{ inputs.wintty_seam }}
+          TRACE_WRITE_CELL_INPUT: ${{ inputs.trace_write_cell }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/measurement-artifacts"
+          # Diagnostic only; empty keeps the collector's write path exactly as it was.
+          TRACE_WRITE_CELL="${TRACE_WRITE_CELL_INPUT:-}"
           APPARATUS="$RUNNER_TEMP/hosted-apparatus"
           COMMAND_PATH="$RUNNER_TEMP/collect.ps1"
           CAPTURE_RUN_ID=""
@@ -387,6 +395,7 @@ jobs:
           \$env:TERMINFO_CAPTURE_RUN_ID = "$CAPTURE_RUN_ID"
           \$env:TERMINFO_WINDOWS_INPUT = "$WINDOWS_INPUT_FLAG"
           \$env:TERMINFO_SENTINEL_FIRST = "$SENTINEL_FIRST_FLAG"
+          \$env:TERMINFO_TRACE_WRITE_CELL = "$TRACE_WRITE_CELL"
 
           \$attempts = 0
           while (-not (Test-Path "$WIN_OUT\\collector-ready")) {
