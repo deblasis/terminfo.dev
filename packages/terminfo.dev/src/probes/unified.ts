@@ -180,7 +180,8 @@ export function createTermProbeSource({
     measureRenderedWidth: (text) => measureRenderedWidth(text, process.env.TERMINFO_SENTINEL_FIRST === "1"),
     query,
     queryOutcome,
-    queryWithSentinel,
+    queryWithSentinel: (sequence, pattern, timeoutMs) =>
+      queryWithSentinel(sequence, pattern, timeoutMs, process.env.TERMINFO_SENTINEL_FIRST === "1"),
     // The rows opt in from the environment; the collector's own calibration does not, because a
     // sentinel-first read waits its grace window every time and the calibration has a fixed budget.
     queryWithSentinelOutcome: (sequence, pattern, timeoutMs) =>

@@ -18,6 +18,14 @@ function replySource(sequence: string, reply: string): "host" | "terminal" | "no
   return da1.index + da1[0].length < reply.length ? "terminal" : "none"
 }
 
+/** The `queries` array of a JSON query trace, if the text is one. */
+function queriesFromJson(text: string | undefined): unknown {
+  if (text === undefined || !text.startsWith("{")) return undefined
+  const parsed: unknown = JSON.parse(text)
+  if (parsed === null || typeof parsed !== "object" || !("queries" in parsed)) return undefined
+  return parsed.queries
+}
+
 /** The console host a reason names: a text read's recorded host, else the ownership receipt's image. */
 function consoleHostBinary(run: CapturedRunDraft): string {
   const hosts = new Set(
@@ -55,8 +63,16 @@ function consoleHostHold(
   if (stored === undefined) {
     throw new Error(`Run ${run.runId}: ${cell.featureId} cites raw reply ${cell.rawReplyRef}, which the run lacks`)
   }
-  const queries = stored.startsWith("{") ? (JSON.parse(stored) as { queries?: unknown }).queries : undefined
-  if (stored.startsWith("{") && (!Array.isArray(queries) || queries.length === 0)) return undefined
+  let queries: unknown
+  if (stored.startsWith("{")) {
+    queries = queriesFromJson(stored)
+    if (!Array.isArray(queries) || queries.length === 0) return undefined
+  } else {
+    // Some probes keep their query trace beside the reply (device.*: <ref>.trace) instead of
+    // inside it; without it the sequence is lost and every reply looks host-answered.
+    const traced = queriesFromJson(run.rawReplies[`${cell.rawReplyRef}.trace`])
+    if (Array.isArray(traced) && traced.length > 0) queries = traced
+  }
   const sources = Array.isArray(queries)
     ? queries.map((query: unknown, index) => {
         const { sequence, raw } = (query ?? {}) as { sequence?: unknown; raw?: unknown }
