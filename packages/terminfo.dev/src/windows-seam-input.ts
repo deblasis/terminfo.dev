@@ -17,6 +17,8 @@ import { loadWin32InputOs } from "./windows-user32.ts"
 
 const PIPE_PREFIX = "wintty-test-seam-"
 const SESSION_TOKEN = /^[0-9a-f]{32}$/u
+/** A missing reply fails the request and disconnects the seam instead of hanging the collector. */
+const SEAM_REQUEST_TIMEOUT_MS = 5000
 
 /** A refusal from the seam, or from this client before anything was sent. */
 export class SeamInputRefused extends Error {
@@ -30,6 +32,8 @@ export interface SeamInputOptions {
   readonly connect?: (path: string) => Promise<NodeJS.ReadWriteStream>
   /** Injection seam for tests: the layout's character scan. Production asks user32. */
   readonly keyScan?: (char: string) => { vk: number; shiftState: number } | null
+  /** Per-request reply timeout; defaults to SEAM_REQUEST_TIMEOUT_MS. */
+  readonly timeoutMs?: number
 }
 
 /** The token this run's app was launched with, or undefined when the seam is off. */
@@ -50,6 +54,7 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
     throw new SeamInputRefused("the seam mechanism needs a 32-character hex session token")
   }
   const path = `\\\\.\\pipe\\${PIPE_PREFIX}${options.token}`
+  const timeoutMs = options.timeoutMs ?? SEAM_REQUEST_TIMEOUT_MS
   const connect =
     options.connect ??
     ((pipe: string): Promise<NodeJS.ReadWriteStream> => {
@@ -63,6 +68,7 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
   let opened: Promise<NodeJS.ReadWriteStream> | undefined
   let buffer = ""
   let answer: ((line: string) => void) | undefined
+  let broken: string | undefined
   let queue: Promise<unknown> = Promise.resolve()
 
   async function ready(): Promise<NodeJS.ReadWriteStream> {
@@ -93,12 +99,29 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
   }
 
   async function requestNow(op: string, args: Record<string, unknown>): Promise<void> {
+    if (broken !== undefined) throw new SeamInputRefused(broken)
     const stream = await ready()
     const line = `${JSON.stringify({ op, ...args })}\n`
     const { promise: reply, resolve } = Promise.withResolvers<string>()
     answer = resolve
     stream.write(line)
-    const text = await reply
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let text: string
+    try {
+      text = await Promise.race([
+        reply,
+        new Promise<string>((_resolved, reject) => {
+          timer = setTimeout(() => {
+            if (answer === resolve) answer = undefined
+            stream.destroy()
+            broken = `${op}: no seam reply within ${String(timeoutMs)} ms; the seam is treated as disconnected`
+            reject(new SeamInputRefused(broken))
+          }, timeoutMs)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
     let parsed: { ok?: unknown; error?: unknown }
     try {
       parsed = JSON.parse(text) as { ok?: unknown; error?: unknown }

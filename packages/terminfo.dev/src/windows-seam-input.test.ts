@@ -15,12 +15,17 @@ class FakePipe extends EventEmitter {
   readonly lines: string[] = []
   /** Per-op answers, for the refusal cases. */
   readonly answers = new Map<string, { ok: boolean; error?: string }>()
+  /** Ops that never answer, for the timeout case. */
+  readonly silent = new Set<string>()
 
   setEncoding(): void {}
+
+  destroy(): void {}
 
   write(line: string): boolean {
     this.lines.push(line)
     const request = JSON.parse(line) as { op: string }
+    if (this.silent.has(request.op)) return true
     const answer = this.answers.get(request.op) ?? { ok: true }
     queueMicrotask(() => this.emit("data", `${JSON.stringify({ op: request.op, ...answer })}\n`))
     return true
@@ -119,4 +124,18 @@ test("requests are serialized: two keys do not interleave their lines", async ()
   const seam = mechanism(pipe)
   await Promise.all([seam.key("a"), seam.key("b")])
   expect(pipe.lines.map((line) => JSON.parse(line).vk)).toEqual([0x41, 0x41, 0x42, 0x42])
+})
+
+test("a seam that never answers refuses after the timeout and is treated as disconnected", async () => {
+  const pipe = new FakePipe()
+  pipe.silent.add("terminal-key")
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    connect: async () => pipe as never,
+    keyScan: scan,
+    timeoutMs: 20,
+  })
+  await expect(seam.key("a")).rejects.toThrow(/terminal-key: no seam reply within 20 ms/u)
+  await expect(seam.key("a")).rejects.toThrow(/disconnected/u)
+  expect(pipe.lines).toHaveLength(1)
 })
