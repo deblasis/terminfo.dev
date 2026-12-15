@@ -367,6 +367,10 @@ jobs:
           fi
           cat > "$COMMAND_PATH" <<PS1
           \$ErrorActionPreference = "Continue"
+          # Wintty starts its configured command in two surfaces; one collector per run. A duplicate
+          # exits before touching the log, exit marker or receipt.
+          \$collectorLockPath = "$WIN_OUT\\collector.lock"
+          try { \$collectorLock = [System.IO.File]::Open(\$collectorLockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None) } catch { exit 0 }
           \$env:PATH = "$APP_DIR;$BUN_DIR;$NODE_DIR;" + \$env:PATH
           \$env:TERMINFO_DISPOSABLE_RECEIPT = "$WIN_OUT\\host-measured.json"
           \$env:TERMINFO_CAPTURE_DIRECTORY = "$WIN_OUT\\artifacts"
@@ -465,7 +469,7 @@ jobs:
                 exit 1
               fi
               WINTTY_COLLECT_FWD="${WINTTY_TEMP_ROOT_WIN//\\//}/collect.ps1"
-              printf 'command = powershell.exe -NoProfile -ExecutionPolicy Bypass -File %s\nwindows-single-instance = false\nquick-terminal-key = ctrl+shift+alt+f12\n' "$WINTTY_COLLECT_FWD" > "$WINTTY_TEMP_ROOT/wintty/config.wintty"
+              printf 'command = powershell.exe -NoProfile -ExecutionPolicy Bypass -File %s\nwindows-single-instance = false\nshell-integration = none\nquick-terminal-key = ctrl+shift+alt+f12\n' "$WINTTY_COLLECT_FWD" > "$WINTTY_TEMP_ROOT/wintty/config.wintty"
               APP_ARGV=("$RUNNER_TEMP/wintty/Wintty.exe")
               printf '%s\0' "${APP_ARGV[@]}" | node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" --app-argv > "$OUT/app-argv.json"
               TEMP="$WINTTY_TEMP_ROOT_WIN" \
