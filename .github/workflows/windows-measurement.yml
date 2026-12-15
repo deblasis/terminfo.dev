@@ -459,7 +459,7 @@ jobs:
               mkdir -p "$WINTTY_TEMP_ROOT/wintty" "$WINTTY_TEMP_ROOT/state" "$WINTTY_TEMP_ROOT/sessiond/data" "$WINTTY_TEMP_ROOT/sessiond/logs" "$WINTTY_TEMP_ROOT/sessiond/bin"
               cp -r "$RUNNER_TEMP/wintty/sessiond/." "$WINTTY_TEMP_ROOT/sessiond/bin/"
               cp "$COMMAND_PATH" "$WINTTY_TEMP_ROOT/collect.ps1"
-              WINTTY_RUN_ID="$(jq -r '.runId' "$OUT/job-start.json")"
+              WINTTY_RUN_ID="$(node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" run-id "$OUT/job-start.json" | tr -d '\r\n')"
               if ! printf '%s' "$WINTTY_RUN_ID" | grep -Eq '^[0-9a-f]{32}$'; then
                 echo "Invalid hosted run id for Wintty: $WINTTY_RUN_ID" >&2
                 exit 1
