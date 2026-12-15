@@ -474,7 +474,7 @@ jobs:
                 exit 1
               fi
               WINTTY_COLLECT_FWD="${WINTTY_TEMP_ROOT_WIN//\\//}/collect.ps1"
-              printf 'command = powershell.exe -NoProfile -ExecutionPolicy Bypass -File %s\nwindows-single-instance = false\nshell-integration = none\nquick-terminal-key = ctrl+shift+alt+f12\n' "$WINTTY_COLLECT_FWD" > "$WINTTY_TEMP_ROOT/wintty/config.wintty"
+              printf 'command = powershell.exe -NoProfile -ExecutionPolicy Bypass -File %s\nwindows-single-instance = false\nshell-integration = none\nwindow-padding-x = 0\nwindow-padding-y = 0\nquick-terminal-key = ctrl+shift+alt+f12\n' "$WINTTY_COLLECT_FWD" > "$WINTTY_TEMP_ROOT/wintty/config.wintty"
               APP_ARGV=("$RUNNER_TEMP/wintty/Wintty.exe")
               printf '%s\0' "${APP_ARGV[@]}" | node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" --app-argv > "$OUT/app-argv.json"
               TEMP="$WINTTY_TEMP_ROOT_WIN" \
