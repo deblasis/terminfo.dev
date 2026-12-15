@@ -512,6 +512,12 @@ jobs:
             sleep 1
           done
           echo "$APP_ID collector did not finish within 900 seconds; see launcher/collector artifacts" >&2
+          # A still-running pane holds collector.log/draft open and breaks the artifact zip; stop
+          # Wintty so the always-run upload can capture what the run reached.
+          if [[ "$APP_ID" == wintty ]]; then
+            powershell.exe -NoProfile -Command "Get-Process Wintty -ErrorAction SilentlyContinue | Stop-Process -Force" >/dev/null 2>&1 || true
+            sleep 1
+          fi
           exit 1
 
       - name: Qualify the owned application terminal
