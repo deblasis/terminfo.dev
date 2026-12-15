@@ -484,12 +484,15 @@ jobs:
               APP_ARGV=("$RUNNER_TEMP/wintty/Wintty.exe")
               printf '%s\0' "${APP_ARGV[@]}" | node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" --app-argv > "$OUT/app-argv.json"
               # The seam is opt-in: the hosted seam-enabled run has hung the collector at the 900 s bound.
-              WINTTY_SEAM_ENV=()
+              # The launch goes through one env invocation so the optional seam variables are plain
+              # arguments in an array; a splice inside a backslash-continued assignment list is split.
+              WINTTY_SEAM_ARGS=()
               if [[ "$WINTTY_SEAM" == "true" ]]; then
                 WINTTY_SEAM_TOKEN="$(node -e "process.stdout.write(require('node:crypto').randomBytes(16).toString('hex'))")"
-                WINTTY_SEAM_ENV=(WINTTY_TEST_SEAM="$WINTTY_SEAM_TOKEN" WINTTY_TEST_SEAM_INPUT=1)
+                WINTTY_SEAM_ARGS=(WINTTY_TEST_SEAM="$WINTTY_SEAM_TOKEN" WINTTY_TEST_SEAM_INPUT=1)
               fi
-              TEMP="$WINTTY_TEMP_ROOT_WIN" \
+              env \
+                TEMP="$WINTTY_TEMP_ROOT_WIN" \
                 TMP="$WINTTY_TEMP_ROOT_WIN" \
                 XDG_CONFIG_HOME="$WINTTY_TEMP_ROOT_WIN" \
                 WINTTY_TEST_CONFIG=1 \
@@ -501,7 +504,7 @@ jobs:
                 WINTTY_SESSIOND_BIN_DIR="$WINTTY_TEMP_ROOT_WIN\\sessiond\\bin" \
                 XDG_STATE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-state" \
                 XDG_CACHE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-cache" \
-                ${WINTTY_SEAM_ENV[@]+"${WINTTY_SEAM_ENV[@]}"} \
+                ${WINTTY_SEAM_ARGS[@]+"${WINTTY_SEAM_ARGS[@]}"} \
                 "${APP_ARGV[@]}" > "$OUT/launcher.log" 2>&1 &
               ;;
             *) echo "Unknown Windows collection app: $APP_ID" >&2; exit 1 ;;
