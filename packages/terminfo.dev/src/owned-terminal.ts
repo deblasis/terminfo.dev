@@ -2148,11 +2148,12 @@ export async function createOwnedTerminal(options: {
     )
     hostedAncestor = requireHostedWindowsAppAncestor(hostedWindowsApp.comm, windowsAncestry)
     // Classic conhost.exe is itself the console host (it does not spawn a second child host); every
-    // other hosted Windows terminal keeps the sibling table lookup (#39390, @cto 8abe5a30).
+    // other hosted Windows terminal uses the sibling table lookup (#39390, @cto 8abe5a30), naming
+    // one host only when every candidate is proven to be the same image at the same path.
     windowsConsoleHost =
       hostedWindowsApp.id === "conhost"
         ? { status: "named", host: { image: "conhost.exe", pid: hostedAncestor.pid, ppid: hostedAncestor.ppid } }
-        : consoleHostFromTable(hostedAncestor.pid, windowsTable)
+        : ownedConsoleHostLookup(hostedAncestor.pid, windowsTable, windowsKernel)
     process.stderr.write(
       `Hosted Windows console buffer owner: ${
         windowsConsoleHost.status === "named"
