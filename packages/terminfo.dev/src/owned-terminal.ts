@@ -2890,6 +2890,7 @@ export async function createOwnedTerminal(options: {
       ...(binding.platform === "darwin" && { captureWindowSelection: hostedApp?.captureWindowSelection ?? "unique" }),
       ...(hostedAppId && { hostedAppId }),
       ...(hostedApp?.captureChromeBand && { captureChromeBand: hostedApp.captureChromeBand }),
+      ...(hostedWindowsApp?.captureChromeBand && { captureChromeBand: hostedWindowsApp.captureChromeBand }),
       ...(hostedApp?.launchSettle && { launchSettle: hostedApp.launchSettle }),
       ...(hostedApp?.scrollbackUnavailable && { scrollbackUnavailable: hostedApp.scrollbackUnavailable }),
       // 34313: chosen here, from the qualified subject, BEFORE any input install, so a failed install keeps the

@@ -1953,7 +1953,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         },
         onRetained,
       })
-      installPixelCapture(windowsCapture, undefined, undefined, windowsCapture.windowId)
+      installPixelCapture(windowsCapture, undefined, terminal.captureChromeBand, windowsCapture.windowId)
     }
     if (captureDirectory && process.platform === "linux") {
       if (!executable) throw new Error("Configured Linux capture lacks measured executable")
