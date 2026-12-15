@@ -23,6 +23,11 @@ on:
         type: boolean
         required: false
         default: true
+      wintty_seam:
+        description: "Arm the Wintty test seam (WINTTY_TEST_SEAM / WINTTY_TEST_SEAM_INPUT) on the wintty row; experimental, the hosted seam has hung the collector at the 900 s bound"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -302,6 +307,7 @@ jobs:
         env:
           APP_ID: ${{ matrix.id }}
           WINDOWS_INPUT: ${{ inputs.windows_input }}
+          WINTTY_SEAM: ${{ inputs.wintty_seam }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/measurement-artifacts"
@@ -477,6 +483,12 @@ jobs:
               printf 'initial-command = powershell.exe -NoProfile -ExecutionPolicy Bypass -File %s\nwindows-single-instance = false\nshell-integration = none\nwindow-padding-x = 0\nwindow-padding-y = 0\nquick-terminal-key = ctrl+shift+alt+f12\n' "$WINTTY_COLLECT_FWD" > "$WINTTY_TEMP_ROOT/wintty/config.wintty"
               APP_ARGV=("$RUNNER_TEMP/wintty/Wintty.exe")
               printf '%s\0' "${APP_ARGV[@]}" | node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" --app-argv > "$OUT/app-argv.json"
+              # The seam is opt-in: the hosted seam-enabled run has hung the collector at the 900 s bound.
+              WINTTY_SEAM_ENV=()
+              if [[ "$WINTTY_SEAM" == "true" ]]; then
+                WINTTY_SEAM_TOKEN="$(node -e "process.stdout.write(require('node:crypto').randomBytes(16).toString('hex'))")"
+                WINTTY_SEAM_ENV=(WINTTY_TEST_SEAM="$WINTTY_SEAM_TOKEN" WINTTY_TEST_SEAM_INPUT=1)
+              fi
               TEMP="$WINTTY_TEMP_ROOT_WIN" \
                 TMP="$WINTTY_TEMP_ROOT_WIN" \
                 XDG_CONFIG_HOME="$WINTTY_TEMP_ROOT_WIN" \
@@ -489,6 +501,7 @@ jobs:
                 WINTTY_SESSIOND_BIN_DIR="$WINTTY_TEMP_ROOT_WIN\\sessiond\\bin" \
                 XDG_STATE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-state" \
                 XDG_CACHE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-cache" \
+                "${WINTTY_SEAM_ENV[@]}" \
                 "${APP_ARGV[@]}" > "$OUT/launcher.log" 2>&1 &
               ;;
             *) echo "Unknown Windows collection app: $APP_ID" >&2; exit 1 ;;
