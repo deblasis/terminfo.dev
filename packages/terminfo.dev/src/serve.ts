@@ -1885,6 +1885,14 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       if (darwinTitleRead !== read) throw new Error("Darwin window title capture owner changed during read")
       return title
     }
+    let windowsTitleRead: TermProbeSource["readTitle"]
+    const readWindowsTitle = async (): Promise<string> => {
+      const read = windowsTitleRead
+      if (!read) throw new Error("Windows window title read has no installed capture owner")
+      const title = await read()
+      if (windowsTitleRead !== read) throw new Error("Windows window title capture owner changed during read")
+      return title
+    }
     const installDarwinCapture = async (terminal: OwnedTerminal) => {
       darwinTitleRead = undefined
       const nativeEditorRead = ["cursor", "com.microsoft.VSCode"].includes(terminal.hostedAppId ?? "")
@@ -1940,6 +1948,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       )
     }
     const installWindowsCapture = async (terminal: OwnedTerminal) => {
+      windowsTitleRead = undefined
       if (!captureDirectory) {
         captureInstallationRefusal = `Verified ${kind} screenshot capture requires TERMINFO_CAPTURE_DIRECTORY to retain its evidence`
         return
@@ -1953,6 +1962,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         },
         onRetained,
       })
+      windowsTitleRead = windowsCapture.readTitle
       installPixelCapture(windowsCapture, undefined, terminal.captureChromeBand, windowsCapture.windowId)
     }
     if (captureDirectory && process.platform === "linux") {
@@ -2068,6 +2078,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
             captureRunId,
             out,
             expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
+            readWindowsTitle,
             windowsHosted: { receiptPath: hostedReceipt },
           })
         } else {
@@ -2082,6 +2093,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
             captureRunId,
             out,
             expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
+            readWindowsTitle,
             windowsOwned: { launch },
           })
         }
@@ -2402,6 +2414,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       )
     } finally {
       darwinTitleRead = undefined
+      windowsTitleRead = undefined
       try {
         await ownedTerminal?.dispose()
       } finally {

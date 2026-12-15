@@ -1901,6 +1901,8 @@ export async function createOwnedTerminal(options: {
   appSemanticCapture?: (featureId: string, phase: string) => Promise<unknown>
   /** The collector's one installed Darwin capture owner, bound after this terminal is constructed. */
   readDarwinTitle?: TermProbeSource["readTitle"]
+  /** The collector's one installed Windows capture owner, bound after this terminal is constructed. */
+  readWindowsTitle?: TermProbeSource["readTitle"]
   /** Test seam for the 37257 Terminal.app tab-title read; production builds it from the owner assertion. */
   terminalAppTabTitle?: () => Promise<string>
 }): Promise<OwnedTerminal> {
@@ -2325,7 +2327,9 @@ export async function createOwnedTerminal(options: {
         ? undefined
         : clipboard && "readTitle" in clipboard
           ? clipboard.readTitle?.bind(clipboard)
-          : undefined
+          : binding.platform === "windows"
+            ? options.readWindowsTitle
+            : undefined
     // 37257 (@cto 9aad8b5e): Terminal.app's protocol title is its owned tab's AppleScript dictionary `custom title`.
     // The window title carries decorations and is checked only so a composite-only tab is refused by name. No fence
     // is written: a title reader must not change the title it reads. Built on first use because the owner object

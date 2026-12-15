@@ -61,6 +61,8 @@ export interface Win32WindowCensus {
 export interface Win32CaptureOs {
   /** Top-level windows owned by `appPid` with current visibility, DPI, class name, and rects. */
   enumerateOwnedWindows(appPid: number): Win32CaptureWindow[]
+  /** `hwnd`'s current window title via `GetWindowTextW`; an empty title is a real reading. */
+  windowTitle(hwnd: bigint): string
   /**
    * Capture `hwnd`'s client area via `PrintWindow(hwnd, hdcMem, PW_CLIENTONLY | PW_RENDERFULLCONTENT)`
    * and return raw top-down 32bpp BGRA bytes (`width * height * 4`). Throws loudly on any Win32 failure.
@@ -93,6 +95,8 @@ interface CaptureUser32Symbols {
   GetWindowRect: Win32NumFn
   GetDpiForWindow: Win32NumFn
   GetClassNameW: Win32NumFn
+  GetWindowTextLengthW: Win32NumFn
+  GetWindowTextW: Win32NumFn
   GetDC: Win32HandleFn
   ReleaseDC: Win32NumFn
   PrintWindow: Win32NumFn
@@ -130,6 +134,8 @@ export function windowsCaptureUser32Declaration(types: {
     GetWindowRect: { args: [types.u64, types.ptr], returns: types.i32 },
     GetDpiForWindow: { args: [types.u64], returns: types.u32 },
     GetClassNameW: { args: [types.u64, types.ptr, types.i32], returns: types.i32 },
+    GetWindowTextLengthW: { args: [types.u64], returns: types.i32 },
+    GetWindowTextW: { args: [types.u64, types.ptr, types.i32], returns: types.i32 },
     GetDC: { args: [types.u64], returns: types.u64 },
     ReleaseDC: { args: [types.u64, types.u64], returns: types.i32 },
     PrintWindow: { args: [types.u64, types.u64, types.u32], returns: types.i32 },
@@ -421,6 +427,20 @@ export function loadWin32CaptureOs(): Win32CaptureOs {
       return results
     },
 
+    windowTitle(hwnd: bigint): string {
+      const chars = user32.GetWindowTextLengthW(handle(hwnd))
+      const capacity = chars + 1
+      const buf = new Uint8Array(capacity * 2)
+      const copied = user32.GetWindowTextW(handle(hwnd), ptr(buf), num(capacity))
+      if (chars < 0 || copied < 0 || (copied === 0 && chars > 0)) {
+        throw new Error(
+          `Windows capture: GetWindowTextW failed for ${formatHwnd(hwnd)} ` +
+            `(GetLastError ${String(kernel32.GetLastError())}); length was ${String(chars)}`,
+        )
+      }
+      return copied === 0 ? "" : new TextDecoder("utf-16le").decode(buf.subarray(0, copied * 2))
+    },
+
     captureClientBgra(hwnd: bigint, width: number, height: number): Uint8Array {
       const bmi = encodeBitmapInfoHeader(width, height)
       // Use the desktop screen DC (0n) to build the compatible bitmap, matching spike run 46296222836
@@ -619,10 +639,21 @@ export async function createWindowsCapture(
     return { decoded, result }
   }
 
+  const readTitle = async (): Promise<string> => {
+    const still = winOs.enumerateOwnedWindows(appPid).find((row) => row.hwnd === target.hwnd)
+    if (!still) {
+      throw new Error(
+        `Windows title read: window ${windowId} is no longer a top-level window owned by pid ${String(appPid)}`,
+      )
+    }
+    return winOs.windowTitle(target.hwnd)
+  }
+
   return {
     capture,
     captureRaw,
     windowId,
     writesDuringSettle: false,
+    readTitle,
   }
 }
