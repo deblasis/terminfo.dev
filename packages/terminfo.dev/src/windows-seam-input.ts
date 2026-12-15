@@ -62,6 +62,10 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
       const socket = createConnection(pipe)
       socket.once("connect", () => resolve(socket))
       socket.once("error", reject)
+      // The pipe stays usable for requests but must not keep the collector alive: the CLI has no
+      // explicit exit, so a refed socket here left the process running after run.json was written
+      // until the workflow's waiter expired.
+      socket.unref()
       return promise
     })
 

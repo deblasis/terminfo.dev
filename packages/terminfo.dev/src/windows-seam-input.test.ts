@@ -4,7 +4,11 @@
  * @consumer serve.ts's owned Wintty input fixture, which hands this mechanism to every input row.
  * @testonly none
  */
+import { spawn } from "node:child_process"
 import { EventEmitter } from "node:events"
+import { createServer, type Server, type Socket } from "node:net"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { expect, test } from "vitest"
 import { createSeamInputMechanism, SeamInputRefused, seamTokenFromEnvironment } from "./windows-seam-input.ts"
 
@@ -139,3 +143,68 @@ test("a seam that never answers refuses after the timeout and is treated as disc
   await expect(seam.key("a")).rejects.toThrow(/disconnected/u)
   expect(pipe.lines).toHaveLength(1)
 })
+
+/**
+ * A bun child uses the seam once against a pipe server owned by THIS test (the hosted shape:
+ * Wintty outlives the collector) and then simply finishes. It must exit by itself: the CLI has no
+ * explicit exit, so a refed client socket left the collector alive after run.json was written,
+ * until the workflow's waiter expired. The collector runs under bun on the runner, so the child
+ * is bun too: Node's strip-only loader cannot import this module's dependency chain.
+ */
+const SEAM_CHILD = [
+  'import { createSeamInputMechanism } from "./windows-seam-input.ts"',
+  // bun --eval puts the first script argument at argv[1].
+  "const token = process.argv[1]",
+  'await createSeamInputMechanism({ token, keyScan: () => ({ vk: 65, shiftState: 0 }) }).key("a")',
+  'process.stdout.write("done\\n")',
+].join("\n")
+
+/** The bun that runs this test file, when it is bun; Node reports a path ending in node. */
+function bunExecPath(): string | undefined {
+  const exec = process.execPath.toLowerCase()
+  return exec.includes("bun") ? process.execPath : undefined
+}
+
+test.skipIf(bunExecPath() === undefined)("the seam pipe does not keep the collector's process alive", async () => {
+  const name = `wintty-test-seam-${TOKEN}`
+  const path = process.platform === "win32" ? `\\\\.\\pipe\\${name}` : join(tmpdir(), name)
+  const server = createServer((socket) => {
+    socket.setEncoding("utf8")
+    socket.on("data", (chunk: string) => {
+      for (const line of chunk.split("\n")) {
+        if (!line) continue
+        const { op } = JSON.parse(line) as { op: string }
+        socket.write(`${JSON.stringify({ op, ok: true })}\n`)
+      }
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(path, resolve))
+  const child = spawn(bunExecPath() as string, ["--eval", SEAM_CHILD, TOKEN], {
+    cwd: import.meta.dirname,
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let output = ""
+  let errors = ""
+  child.stdout.setEncoding("utf8")
+  child.stderr.setEncoding("utf8")
+  child.stdout.on("data", (chunk: string) => {
+    output += chunk
+  })
+  child.stderr.on("data", (chunk: string) => {
+    errors += chunk
+  })
+  // A real deadline, not a wait: the failure under test is a process that never exits, which only the
+  // platform event loop can show, so fake timers cannot stand in. It fires only on the regression.
+  const timer = setTimeout(() => child.kill(), 8000)
+  try {
+    const code = await new Promise<number | null>((resolve) => child.on("exit", resolve))
+    // A refed client socket leaves bun running here until the kill above.
+    expect(errors).toBe("")
+    expect(output).toBe("done\n")
+    expect(code).toBe(0)
+  } finally {
+    clearTimeout(timer)
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
