@@ -168,6 +168,12 @@ export function createTermProbeSource({
     randomUUID: () => globalThis.crypto.randomUUID(),
     write(text: string) {
       onWrite?.(text)
+      // Diagnostic, off unless TERMINFO_TRACE_WRITE_CELL names a "row;col" (CUP) address: prints the
+      // stack of every write that addresses that cell, to name which probe step blanked it.
+      const traceCell = process.env.TERMINFO_TRACE_WRITE_CELL
+      if (traceCell !== undefined && text.includes(`\x1b[${traceCell}H`)) {
+        process.stderr.write(`TRACE_WRITE_CELL ${traceCell}: ${JSON.stringify(text).slice(0, 160)}\n${new Error("trace").stack ?? ""}\n`)
+      }
       writeTTY(text)
     },
     async queryCursorPosition() {
