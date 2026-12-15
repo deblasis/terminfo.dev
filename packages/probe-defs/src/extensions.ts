@@ -8742,13 +8742,13 @@ const extensionDefinitions: ProbeDefinition[] = [
           try {
             for (const control of controls) {
               ctx.write(`\x1b]2;${control}\x07`)
-              readings.push(await read())
+              readings.push((await settledTitle(read, control, readings.at(-1) ?? before)).value)
             }
             if (readings[0] !== controls[0] || readings[1] !== controls[1]) {
               result = methodUnavailable("Owned title reader failed the OSC 0 title-clause controls")
             } else {
               ctx.write(`\x1b]0;${OSC0_PAYLOAD}\x07`)
-              state.title = await read()
+              state.title = (await settledTitle(read, OSC0_PAYLOAD, controls[1])).value
               if (state.title === controls[1]) {
                 result = parserStateResult(false, "OSC 0 sets both icon and window title", state)
               } else if (state.title !== OSC0_PAYLOAD) {
@@ -8792,7 +8792,7 @@ const extensionDefinitions: ProbeDefinition[] = [
             throw error
           } finally {
             ctx.write(`\x1b]2;${before}\x07`)
-            state.restored = await read()
+            state.restored = (await settledTitle(read, before, state.title)).value
             if (state.restored !== before) {
               // A cleanup failure is recorded on the reading, or on the error already propagating, never in place of
               // either. `result` is undefined here only because the try threw; a plain return added inside that try
@@ -8943,7 +8943,7 @@ const extensionDefinitions: ProbeDefinition[] = [
           try {
             for (const control of controls) {
               ctx.write(`\x1b]2;${control}\x07`)
-              controlReadings.push(await read())
+              controlReadings.push((await settledTitle(read, control, controlReadings.at(-1) ?? before)).value)
             }
             if (controlReadings[0] !== controls[0] || controlReadings[1] !== controls[1]) {
               // #33375: the run's own OSC 2 controls are what qualify this title surface. Where an absent title
@@ -8955,10 +8955,10 @@ const extensionDefinitions: ProbeDefinition[] = [
                 : reviewResult("app-title-control", OSC7_TITLE_CONTROL_OPEN, OSC7_TITLE_CONTROL_OPEN, state)
             } else {
               ctx.write("\x1b]2;\x07")
-              state.empty = await read()
+              state.empty = (await settledTitle(read, "", controlReadings[1])).value
               for (const path of paths) {
                 ctx.write(`\x1b]7;file://localhost${path}\x07`)
-                readings.push(await read())
+                readings.push((await settledTitle(read, path, readings.at(-1) ?? state.empty)).value)
               }
               ctx.write("\x1b]7654;file://localhost/terminfo-cwd-negative\x07")
               state.negative = await read()
@@ -8983,7 +8983,7 @@ const extensionDefinitions: ProbeDefinition[] = [
           } finally {
             ctx.write("\x1b]7;\x07")
             ctx.write(`\x1b]2;${before}\x07`)
-            state.restored = await read()
+            state.restored = (await settledTitle(read, before, state.negative)).value
             if (state.restored !== before) {
               // A cleanup failure is recorded on the reading, or on the error already propagating, never in place of
               // either. `result` is undefined here only because the try threw; a plain return added inside that try
