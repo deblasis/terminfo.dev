@@ -85,6 +85,8 @@ export type RegionRead = (request: {
   pixelGeometry?: PixelGeometry
   /** Cells the probe's own output may cover; the read's sentinel is never painted there (33985). */
   avoid?: CellRegion
+  /** Cells the observer's sentinel pair must not paint; the chooser stays clear of them (34240). */
+  keepClear?: readonly CellRegion[]
   restoreAfterPaint?: string
   /** The screen mode the probe's own write left set for this read (#34932, @cto 34932-reverse-seam-ruling-2325 item 4). */
   /** Read this frame under the mode calibration witnessed (#34932, #37701). */
@@ -100,7 +102,7 @@ export function collectorRegionRead(ctx: TermProbeSource): RegionRead | null {
   // A text arm hands the region readback its own cells adapter; every other arm reads pixels.
   const capture = ctx.cells ?? ctx.capture
   if (!capture) return null
-  return async ({ role, label, region, pixelGeometry, avoid, restoreAfterPaint, screenMode }) => {
+  return async ({ role, label, region, pixelGeometry, avoid, keepClear, restoreAfterPaint, screenMode }) => {
     // A cells read has no paint to select, so asking it for a screen mode is a caller bug, never ignored.
     if (screenMode !== undefined && ctx.cells) {
       throw new Error(`${label}: a text-cells read cannot select the ${screenMode} screen mode`)
@@ -111,6 +113,7 @@ export function collectorRegionRead(ctx: TermProbeSource): RegionRead | null {
       cells: region,
       pixelGeometry,
       ...(avoid ? { avoid } : {}),
+      ...(keepClear && keepClear.length > 0 ? { keepClear } : {}),
       ...(restoreAfterPaint !== undefined ? { restoreAfterPaint } : {}),
       ...(screenMode !== undefined ? { screenMode } : {}),
     })
@@ -2192,6 +2195,23 @@ export async function captureRegionGeometry(
 }
 
 /**
+ * The row's reads with the measured region named on every one of them.
+ *
+ * The observer that anchors a pixel crop paints a sentinel pair and restores it with blanks. It
+ * chooses that pair from a pre-paint frame, on cells that frame shows as background, steering clear
+ * of every region the request names. A row's seed is one such region, and on a terminal still drawing
+ * it the frame shows the seed's cells blank: an unnamed region handed the chooser a cell holding a
+ * glyph a moment later, and the restore blanked it (measured on Wintty: the K of editing.sl, at 2;2,
+ * in every hosted run). Naming the region keeps the pair out of it. A request that names regions of
+ * its own keeps them.
+ */
+export function regionScopedRead(ctx: TermProbeSource, region: CellRegion): RegionRead | null {
+  const collectorRead = collectorRegionRead(ctx)
+  if (!collectorRead) return null
+  return (request) => collectorRead({ ...request, keepClear: [region, ...(request.keepClear ?? [])] })
+}
+
+/**
  * The whole region decision for one row, or null when this run has no owned capture. Bounds are
  * refused before any byte; then the terminal's own pixel report is queried here, once. A terminal
  * that answers those queries with something unusable is inconclusive BY NAME. Retained replies
@@ -2207,7 +2227,7 @@ export async function captureRegionCallbackResult(
   spec: Omit<RegionReadback, "pixelGeometry">,
   callerHasQuery = false,
 ): Promise<ProbeCallbackResult | null> {
-  const read = collectorRegionRead(ctx)
+  const read = regionScopedRead(ctx, spec.region)
   if (!read) return null
   // A row whose reset clears two or more setup attributes has no reference independent of that
   // reset, so this oracle declines it BY NAME before a byte: a reference that misses the same part of
@@ -2390,9 +2410,9 @@ export async function captureSameRunPhases(
   decide: (run: SameRunCapture, digest: (name: string) => string) => ProbeCallbackResult,
 ): Promise<ProbeCallbackResult | null> {
   if (!ctx.capture || ctx.captureKind === "text-cells") return null
-  const read = collectorRegionRead(ctx)
-  if (!read) return null
   const region = { top: 3, left: 3, bottom: 3, right: 2 + sampleCells }
+  const read = regionScopedRead(ctx, region)
+  if (!read) return null
   const spec = { region, sentinel: SENTINEL, cursorRow: 2, minRows: 3, minCols: region.right + 1 }
   const reported = await captureRegionGeometry(ctx, id, spec, true)
   if ("pass" in reported) return reported
