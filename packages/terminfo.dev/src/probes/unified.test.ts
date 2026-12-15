@@ -4850,6 +4850,7 @@ it("stops the batch when modes.deccolm leaves a different stty size", async () =
     expect(batch.results.find((result) => result.featureId === next.id)).toMatchObject({
       status: "probe-invalid",
       reason: "modes.deccolm left the terminal at 30x80; it started at 30x120",
+      attempt: { scope: "collection", startedAt: expect.any(String) },
     })
   } finally {
     deccolm.term = original.term
