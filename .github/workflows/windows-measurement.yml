@@ -358,6 +358,10 @@ jobs:
           # Hosted input is on by default (keys only, #30723); windows_input=false switches it off, and only Windows Terminal has a bound route.
           WINDOWS_INPUT_FLAG=0
           if [[ "$WINDOWS_INPUT" == true && "$APP_ID" == windows-terminal ]]; then WINDOWS_INPUT_FLAG=1; fi
+          # Wintty answers a query faster than the console host answers DA1; without the sentinel
+          # first, the reply is credited to the console host. The owned measurement used this order.
+          SENTINEL_FIRST_FLAG=0
+          if [[ "$APP_ID" == wintty ]]; then SENTINEL_FIRST_FLAG=1; fi
 
           PROBE_IDS_ARGS=""
           if [[ "$PROBE_IDS" != null ]]; then
@@ -376,6 +380,7 @@ jobs:
           \$env:TERMINFO_CAPTURE_DIRECTORY = "$WIN_OUT\\artifacts"
           \$env:TERMINFO_CAPTURE_RUN_ID = "$CAPTURE_RUN_ID"
           \$env:TERMINFO_WINDOWS_INPUT = "$WINDOWS_INPUT_FLAG"
+          \$env:TERMINFO_SENTINEL_FIRST = "$SENTINEL_FIRST_FLAG"
 
           \$attempts = 0
           while (-not (Test-Path "$WIN_OUT\\collector-ready")) {
