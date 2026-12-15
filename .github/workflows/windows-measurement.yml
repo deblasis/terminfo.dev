@@ -474,6 +474,7 @@ jobs:
                 exit 1
               fi
               WINTTY_COLLECT_FWD="${WINTTY_TEMP_ROOT_WIN//\\//}/collect.ps1"
+              WINTTY_SEAM_TOKEN="$(node -e "process.stdout.write(require('node:crypto').randomBytes(16).toString('hex'))")"
               printf 'command = powershell.exe -NoProfile -ExecutionPolicy Bypass -File %s\nwindows-single-instance = false\nshell-integration = none\nquick-terminal-key = ctrl+shift+alt+f12\n' "$WINTTY_COLLECT_FWD" > "$WINTTY_TEMP_ROOT/wintty/config.wintty"
               APP_ARGV=("$RUNNER_TEMP/wintty/Wintty.exe")
               printf '%s\0' "${APP_ARGV[@]}" | node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" --app-argv > "$OUT/app-argv.json"
@@ -482,6 +483,8 @@ jobs:
                 XDG_CONFIG_HOME="$WINTTY_TEMP_ROOT_WIN" \
                 WINTTY_TEST_CONFIG=1 \
                 WINTTY_TEST_RUN_ID="$WINTTY_RUN_ID" \
+                WINTTY_TEST_SEAM="$WINTTY_SEAM_TOKEN" \
+                WINTTY_TEST_SEAM_INPUT=1 \
                 WINTTY_STATE_BASE="$WINTTY_TEMP_ROOT_WIN\\state" \
                 WINTTY_SESSIOND_PIPE="\\\\.\\pipe\\winttyd-test-$WINTTY_RUN_ID" \
                 WINTTY_SESSIOND_DATA_DIR="$WINTTY_TEMP_ROOT_WIN\\sessiond\\data" \
