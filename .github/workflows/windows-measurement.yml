@@ -501,7 +501,7 @@ jobs:
                 WINTTY_SESSIOND_BIN_DIR="$WINTTY_TEMP_ROOT_WIN\\sessiond\\bin" \
                 XDG_STATE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-state" \
                 XDG_CACHE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-cache" \
-                "${WINTTY_SEAM_ENV[@]}" \
+                ${WINTTY_SEAM_ENV[@]+"${WINTTY_SEAM_ENV[@]}"} \
                 "${APP_ARGV[@]}" > "$OUT/launcher.log" 2>&1 &
               ;;
             *) echo "Unknown Windows collection app: $APP_ID" >&2; exit 1 ;;
