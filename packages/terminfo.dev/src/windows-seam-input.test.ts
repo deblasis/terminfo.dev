@@ -25,7 +25,12 @@ class FakePipe extends EventEmitter {
 
   setEncoding(): void {}
 
-  destroy(): void {}
+  destroyed = false
+
+  destroy(): void {
+    this.destroyed = true
+    this.emit("close")
+  }
 
   write(line: string): boolean {
     this.lines.push(line)
@@ -395,4 +400,42 @@ test("notification-control refuses an empty body and surfaces a seam refusal", a
   await expect(mechanism(malformed).sendNotificationControl({ title: "control", body: "nonce" })).rejects.toThrow(
     /notification id/u,
   )
+})
+
+test("yieldConnection closes and detaches the connection so a second process can take the single-instance pipe", async () => {
+  const pipes: FakePipe[] = []
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: async () => {
+      const pipe = new FakePipe()
+      pipes.push(pipe)
+      return pipe as never
+    },
+  })
+  await seam.focus()
+  expect(pipes).toHaveLength(1)
+  expect(pipes[0]!.destroyed).toBe(false)
+  await seam.yieldConnection!()
+  expect(pipes[0]!.destroyed).toBe(true)
+  await seam.focus()
+  expect(pipes).toHaveLength(2)
+  expect(pipes[1]!.destroyed).toBe(false)
+})
+
+test("a failed connection attempt can be retried by the next request", async () => {
+  const pipe = new FakePipe()
+  let attempts = 0
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: async () => {
+      attempts += 1
+      if (attempts === 1) throw new Error("pipe still transitioning")
+      return pipe as never
+    },
+  })
+  await expect(seam.focus()).rejects.toThrow(/pipe still transitioning/u)
+  await seam.focus()
+  expect(attempts).toBe(2)
 })

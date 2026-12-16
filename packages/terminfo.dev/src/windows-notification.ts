@@ -88,21 +88,35 @@ async function defaultRunTerminalSideControl(input: TerminalSideControlRequest):
     'const token = process.env.WINTTY_TEST_SEAM || "";',
     'if (!/^[0-9a-f]{32}$/.test(token)) { process.stderr.write("WINTTY_TEST_SEAM is missing or malformed\\n"); process.exit(2); }',
     `const body = ${JSON.stringify(input.nonce)};`,
-    `const socket = net.createConnection(${JSON.stringify("\\\\.\\pipe\\wintty-test-seam-")} + token);`,
-    'let buffer = "";',
-    'socket.setEncoding("utf8");',
-    'socket.on("connect", () => { socket.write(JSON.stringify({ op: "notification-control", title: "terminfo-terminal-control", body }) + "\\n"); });',
-    'socket.on("data", (chunk) => {',
-    "  buffer += chunk;",
-    '  const end = buffer.indexOf("\\n");',
-    "  if (end < 0) return;",
-    "  let reply;",
-    '  try { reply = JSON.parse(buffer.slice(0, end)); } catch { process.stderr.write("bad seam reply\\n"); process.exit(4); }',
-    '  if (reply.ok !== true || typeof reply.id !== "number") { process.stderr.write(String(reply.error || "notification-control refused") + "\\n"); process.exit(3); }',
-    "  socket.end();",
-    "  process.stdout.write(String(reply.id), () => process.exit(0));",
-    "});",
-    'socket.on("error", (error) => { process.stderr.write(error.message + "\\n"); process.exit(5); });',
+    `const pipe = ${JSON.stringify("\\\\.\\pipe\\wintty-test-seam-")} + token;`,
+    "function connect() {",
+    "  const socket = net.createConnection(pipe);",
+    '  let state = "connecting";',
+    '  let buffer = "";',
+    '  socket.setEncoding("utf8");',
+    '  socket.on("connect", () => {',
+    '    state = "sent";',
+    '    socket.write(JSON.stringify({ op: "notification-control", title: "terminfo-terminal-control", body }) + "\\n");',
+    "  });",
+    '  socket.on("data", (chunk) => {',
+    "    buffer += chunk;",
+    '    const end = buffer.indexOf("\\n");',
+    "    if (end < 0) return;",
+    "    let reply;",
+    '    try { reply = JSON.parse(buffer.slice(0, end)); } catch { process.stderr.write("bad seam reply\\n"); process.exit(4); }',
+    '    if (reply.ok !== true || typeof reply.id !== "number") { process.stderr.write(String(reply.error || "notification-control refused") + "\\n"); process.exit(3); }',
+    '    state = "replied";',
+    "    socket.end();",
+    "    process.stdout.write(String(reply.id), () => process.exit(0));",
+    "  });",
+    '  socket.on("error", (error) => {',
+    "    socket.destroy();",
+    '    if (state === "connecting") { setTimeout(connect, 25); return; }',
+    '    if (state === "replied") return;',
+    '    process.stderr.write(error.message + "\\n"); process.exit(5);',
+    "  });",
+    "}",
+    "connect();",
   ].join("\n")
   return await new Promise<{ readonly id: number }>((resolve, reject) => {
     const child = spawn(process.execPath, ["-e", script], {
@@ -209,11 +223,20 @@ export async function createSeamNotificationObserver(
   }
   const waitObserved = async (predicate: () => boolean, timeoutMs: number): Promise<boolean> => {
     const startedAt = Date.now()
+    let lastError: unknown
     for (;;) {
-      await sync()
+      try {
+        await sync()
+        lastError = undefined
+      } catch (error) {
+        lastError = error
+      }
       if (predicate()) return true
       const remaining = timeoutMs - (Date.now() - startedAt)
-      if (remaining <= 0) return false
+      if (remaining <= 0) {
+        if (lastError !== undefined) throw lastError
+        return false
+      }
       await sleep(Math.min(25, Math.max(1, remaining)))
     }
   }
@@ -248,11 +271,12 @@ export async function createSeamNotificationObserver(
   const runTerminalSideControl = options.runTerminalSideControl ?? defaultRunTerminalSideControl
   const terminalStartedAt = Date.now()
   try {
+    await seam.yieldConnection?.()
     const result = await runTerminalSideControl({
       token,
       environment,
       nonce: terminalNonce,
-      timeoutMs: Math.max(deadlineMs, 1000),
+      timeoutMs: Math.max(deadlineMs, 5000),
     })
     if (!Number.isSafeInteger(result.id) || result.id < 1) {
       throw new Error(`terminal-side control returned invalid notification id ${String(result.id)}`)

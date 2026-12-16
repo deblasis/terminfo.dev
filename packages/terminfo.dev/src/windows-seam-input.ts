@@ -85,6 +85,11 @@ export interface SeamInputMechanism extends InputMechanism {
   readNotificationLog(afterId: number): Promise<SeamNotificationLog>
   /** Ask the app's real toast sink for a control notification; returns its recorded entry id. */
   sendNotificationControl(input: SeamNotificationControl): Promise<number>
+  /**
+   * Drop this client's connection so another process (the terminal-side control child) can take the
+   * single-instance seam pipe; the next request reconnects.
+   */
+  yieldConnection?(): Promise<void>
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/u
@@ -122,27 +127,34 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
 
   async function ready(): Promise<NodeJS.ReadWriteStream> {
     if (opened === undefined) {
-      opened = connect(path).then((stream) => {
-        stream.setEncoding("utf8")
-        stream.on("data", (chunk: string) => {
-          buffer += chunk
-          for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
-            const line = buffer.slice(0, end)
-            buffer = buffer.slice(end + 1)
+      let connecting: Promise<NodeJS.ReadWriteStream>
+      connecting = connect(path)
+        .then((stream) => {
+          stream.setEncoding("utf8")
+          stream.on("data", (chunk: string) => {
+            buffer += chunk
+            for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+              const line = buffer.slice(0, end)
+              buffer = buffer.slice(end + 1)
+              const settle = answer
+              answer = undefined
+              settle?.(line)
+            }
+          })
+          // One listener for the connection's life. A listener per request is never consumed on a
+          // socket that does not error, and they accumulate until the emitter warns.
+          stream.on("error", (error: Error) => {
             const settle = answer
             answer = undefined
-            settle?.(line)
-          }
+            settle?.(JSON.stringify({ ok: false, op: "connection", error: error.message }))
+          })
+          return stream
         })
-        // One listener for the connection's life. A listener per request is never consumed on a
-        // socket that does not error, and they accumulate until the emitter warns.
-        stream.on("error", (error: Error) => {
-          const settle = answer
-          answer = undefined
-          settle?.(JSON.stringify({ ok: false, op: "connection", error: error.message }))
+        .catch((error) => {
+          if (opened === connecting) opened = undefined
+          throw error
         })
-        return stream
-      })
+      opened = connecting
     }
     return opened
   }
@@ -202,6 +214,44 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
     // Nothing needs focusing: the seam drives the active pane's own handlers on the UI thread.
     async focus() {
       await ready()
+    },
+    // The Wintty seam accepts one client connection at a time. A second process (the terminal-side
+    // control child) needs the pipe while the collector is idle: drain the queue, close our
+    // connection, and let the next request open a fresh one once the app accepts again.
+    async yieldConnection(): Promise<void> {
+      await queue.catch(() => undefined)
+      const pending = opened
+      if (pending === undefined) return
+      opened = undefined
+      answer = undefined
+      let stream: NodeJS.ReadWriteStream
+      try {
+        stream = await pending
+      } catch {
+        buffer = ""
+        return
+      }
+      await new Promise<void>((resolve) => {
+        let settled = false
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const done = () => {
+          if (settled) return
+          settled = true
+          if (timer !== undefined) clearTimeout(timer)
+          resolve()
+        }
+        timer = setTimeout(done, 250)
+        ;(timer as { unref?: () => void }).unref?.()
+        const closeable = stream as {
+          once?: (event: string, listener: () => void) => void
+          destroy?: () => void
+        }
+        closeable.once?.("close", done)
+        closeable.once?.("error", done)
+        closeable.destroy?.()
+      })
+      answer = undefined
+      buffer = ""
     },
     // Focus leaves through the app's own focus-state handler and comes back, so the terminal's
     // focus-reporting mode sees a real change. The seam has no second OS window: the helper rung

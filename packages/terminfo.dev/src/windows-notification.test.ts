@@ -127,6 +127,34 @@ test("creates the fixture with controls, channel digest, default profile and map
   }
 })
 
+test("the terminal-side control yields the single seam connection before the child runs", async () => {
+  const fake = makeSeam()
+  const order: string[] = []
+  const seam = {
+    ...fake.seam,
+    async yieldConnection() {
+      order.push("yield")
+    },
+  } as unknown as SeamInputMechanism
+  const created = await createSeamNotificationObserver({
+    seam,
+    token: TOKEN,
+    environment: environment(),
+    deadlineMs: 200,
+    pollMs: 5,
+    runTerminalSideControl: async (input) => {
+      order.push("child")
+      return { id: fake.addEntry("terminfo-terminal-control", input.nonce, "") }
+    },
+  })
+  try {
+    expect(order).toEqual(["yield", "child"])
+    expect(created.fixture.terminalSideControl).toBeDefined()
+  } finally {
+    await created.close()
+  }
+})
+
 test("a failed terminal-side control is named in the fixture and does not discard the observer", async () => {
   const fake = makeSeam()
   const created = await createSeamNotificationObserver({
