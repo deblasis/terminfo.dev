@@ -122,6 +122,7 @@ import {
   kittyRootGap,
   kittySelectFrame,
   sampleKittyPlayback,
+  sampleKittyRedraw,
   kittyStartPlayback,
   kittyStopPlayback,
   kittyVirtualPlacement,
@@ -7312,12 +7313,24 @@ const extensionDefinitions: ProbeDefinition[] = [
             "Cursor-only control, cursor moved to row 1, still outside the rectangle",
           )
           // Arm 5 — one ordinary glyph outside the rectangle must change the captured screen.
-          const redrawFirst = await whole("control", "Redraw control, whole window before one ordinary glyph")
-          ctx.write("\x1b[1;1HQ")
-          const redrawSecond = await whole(
-            "control",
-            "Redraw control, whole window after one ordinary glyph outside the rectangle",
-          )
+          // A whole-window capture can land before the app repaints and return the screen as it was
+          // (run 49678035257: the steady screen twice, across this write), so the pair is sampled until
+          // it differs: the second capture at once, then re-samples after a settle wait (sampleKittyRedraw).
+          const redrawRead = await sampleKittyRedraw({
+            shoot: (index) =>
+              whole(
+                "control",
+                index === 0
+                  ? "Redraw control, whole window before one ordinary glyph"
+                  : `Redraw control, whole window after one ordinary glyph outside the rectangle${
+                      index === 1 ? "" : `: re-sample ${String(index - 1)}`
+                    }`,
+              ),
+            between: async () => {
+              ctx.write("\x1b[1;1HQ")
+            },
+            wait: kittyWait,
+          })
           ctx.write(kittyDeleteImage(stillId))
           ctx.write(KITTY_CLEAR)
           ctx.write(kittyPark())
@@ -7383,7 +7396,7 @@ const extensionDefinitions: ProbeDefinition[] = [
             reference: reference.regionDigest,
             secondReference: secondReference.regionDigest,
             cursorOnly: [cursorFirst.regionDigest, cursorSecond.regionDigest],
-            redraw: [redrawFirst.pixelsDigest, redrawSecond.pixelsDigest],
+            redraw: redrawRead.pair,
             playbackElapsedMs,
             refusal: animationRefusal,
           })
