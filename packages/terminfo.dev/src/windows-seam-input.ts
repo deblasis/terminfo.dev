@@ -48,8 +48,13 @@ export function seamTokenFromEnvironment(env: NodeJS.ProcessEnv): string | undef
   return token
 }
 
+export interface SeamInputMechanism extends InputMechanism {
+  /** Primary screen row counts from the app's own page list (the scrollback claim). */
+  readScreenHistory(): Promise<{ totalLines: number; screenLines: number }>
+}
+
 /** One line in, one line out, strictly one request at a time. */
-export function createSeamInputMechanism(options: SeamInputOptions): InputMechanism {
+export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMechanism {
   if (!SESSION_TOKEN.test(options.token)) {
     throw new SeamInputRefused("the seam mechanism needs a 32-character hex session token")
   }
@@ -102,7 +107,7 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
     return opened
   }
 
-  async function requestNow(op: string, args: Record<string, unknown>): Promise<void> {
+  async function requestNow(op: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (broken !== undefined) throw new SeamInputRefused(broken)
     const stream = await ready()
     const line = `${JSON.stringify({ op, ...args })}\n`
@@ -136,10 +141,11 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
       const reason = typeof parsed.error === "string" ? parsed.error : "refused"
       throw new SeamInputRefused(`${op}: ${reason}`)
     }
+    return parsed as Record<string, unknown>
   }
 
   /** One group of requests that must not interleave with another group (a keystroke is a group). */
-  function sequence(run: () => Promise<void>): Promise<void> {
+  function sequence<T>(run: () => Promise<T>): Promise<T> {
     const result = queue.then(run)
     queue = result.catch(() => undefined)
     return result
@@ -174,6 +180,33 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
         helperWindowId,
         focusedWindowIds: [ownedWindowId, helperWindowId, ownedWindowId] as [string, string, string],
       }
+    },
+    // Read the app's own primary-screen history counts (row scrollback claim). The app reads its
+    // terminal's primary page list by key, never the active screen, so an alt-screen excursion is
+    // measured against the primary count. Incoherent replies refuse here and reach the probe as a
+    // named history-reader failure, never as a guessed count.
+    async readScreenHistory(): Promise<{ totalLines: number; screenLines: number }> {
+      const reply = await sequence(() => requestNow("screen-history", {}))
+      const totalLines = reply.totalLines
+      const screenLines = reply.screenLines
+      if (
+        typeof totalLines !== "number" ||
+        !Number.isSafeInteger(totalLines) ||
+        totalLines < 0 ||
+        typeof screenLines !== "number" ||
+        !Number.isSafeInteger(screenLines) ||
+        screenLines < 0
+      ) {
+        throw new SeamInputRefused(
+          `screen-history: reply lacks coherent line counts: ${JSON.stringify(reply)}`,
+        )
+      }
+      if (totalLines < screenLines) {
+        throw new SeamInputRefused(
+          `screen-history: totalLines ${String(totalLines)} is below screenLines ${String(screenLines)}`,
+        )
+      }
+      return { totalLines, screenLines }
     },
     // The seam places the pointer at the active pane's centre and ignores requested coordinates, so
     // the frame only has to admit the points the adapter bounds-checks.

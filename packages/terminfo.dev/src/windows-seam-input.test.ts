@@ -19,7 +19,7 @@ const TOKEN = "0123456789abcdef0123456789abcdef"
 class FakePipe extends EventEmitter {
   readonly lines: string[] = []
   /** Per-op answers, for the refusal cases. */
-  readonly answers = new Map<string, { ok: boolean; error?: string }>()
+  readonly answers = new Map<string, { ok: boolean; error?: string; [key: string]: unknown }>()
   /** Ops that never answer, for the timeout case. */
   readonly silent = new Set<string>()
 
@@ -252,5 +252,31 @@ test("createInjectedInput keeps the seam's focusRoundTrip; a mechanism without o
     key: async () => {},
   }
   expect(createInjectedInput(bare, "XTEST").focusRoundTrip).toBeUndefined()
+})
+
+test("screen-history sends the op and returns the app's two counts", async () => {
+  const pipe = new FakePipe()
+  pipe.answers.set("screen-history", { ok: true, totalLines: 9, screenLines: 5 })
+  const seam = mechanism(pipe)
+  await expect(seam.readScreenHistory()).resolves.toEqual({ totalLines: 9, screenLines: 5 })
+  expect(pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([{ op: "screen-history" }])
+})
+
+test("screen-history refuses incoherent replies instead of guessing a count", async () => {
+  const below = new FakePipe()
+  below.answers.set("screen-history", { ok: true, totalLines: 4, screenLines: 5 })
+  await expect(mechanism(below).readScreenHistory()).rejects.toThrow(/below screenLines/u)
+
+  const missing = new FakePipe()
+  missing.answers.set("screen-history", { ok: true })
+  await expect(mechanism(missing).readScreenHistory()).rejects.toThrow(/coherent line counts/u)
+
+  const fractional = new FakePipe()
+  fractional.answers.set("screen-history", { ok: true, totalLines: 4.5, screenLines: 5 })
+  await expect(mechanism(fractional).readScreenHistory()).rejects.toThrow(/coherent line counts/u)
+
+  const refused = new FakePipe()
+  refused.answers.set("screen-history", { ok: false, error: "history is off" })
+  await expect(mechanism(refused).readScreenHistory()).rejects.toThrow(/screen-history: history is off/u)
 })
 

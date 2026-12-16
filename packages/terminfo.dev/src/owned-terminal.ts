@@ -1940,6 +1940,8 @@ export async function createOwnedTerminal(options: {
   readDarwinTitle?: TermProbeSource["readTitle"]
   /** The collector's one installed Windows capture owner, bound after this terminal is constructed. */
   readWindowsTitle?: TermProbeSource["readTitle"]
+  /** The Windows Wintty seam's primary-screen history reader (bracketed/alt-screen scrollback rows). */
+  readWindowsScrollback?: TermProbeSource["getScrollback"]
   /** Test seam for the 37257 Terminal.app tab-title read; production builds it from the owner assertion. */
   terminalAppTabTitle?: () => Promise<string>
 }): Promise<OwnedTerminal> {
@@ -2765,6 +2767,7 @@ export async function createOwnedTerminal(options: {
         : undefined
     const readScrollback =
       clipboard?.getScrollback?.bind(clipboard) ??
+      options.readWindowsScrollback ??
       (linux && appClipboard && ownedAppId !== "wezterm"
         ? async () => {
             await appClipboard.assertOwned()

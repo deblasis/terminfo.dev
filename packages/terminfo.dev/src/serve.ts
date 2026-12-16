@@ -2104,6 +2104,10 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         }
       } else if (kind === "windowsHosted" || kind === "windowsOwned") {
         // Both Windows arms install the same way; only the proof that built the owner differs.
+        // The Wintty seam is opt-in; when its token is present it serves both input rows and the
+        // primary-screen history reader, on one connection.
+        const winttySeamToken = seamTokenFromEnvironment(process.env)
+        let winttySeam: ReturnType<typeof createSeamInputMechanism> | undefined
         if (kind === "windowsHosted") {
           if (!hostedReceipt) throw new Error("Owned Windows hosted terminal requires a github-hosted-runner receipt")
           ownedTerminal = await createOwnedTerminal({
@@ -2112,6 +2116,12 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
             out,
             expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
             readWindowsTitle,
+            ...(winttySeamToken !== undefined && {
+              readWindowsScrollback: async () => {
+                if (winttySeam === undefined) throw new Error("the Wintty seam was not installed for this run")
+                return winttySeam.readScreenHistory()
+              },
+            }),
             windowsHosted: { receiptPath: hostedReceipt },
           })
         } else {
@@ -2127,6 +2137,12 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
             out,
             expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
             readWindowsTitle,
+            ...(winttySeamToken !== undefined && {
+              readWindowsScrollback: async () => {
+                if (winttySeam === undefined) throw new Error("the Wintty seam was not installed for this run")
+                return winttySeam.readScreenHistory()
+              },
+            }),
             windowsOwned: { launch },
           })
         }
@@ -2159,12 +2175,11 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         // input flag. A connect that fails surfaces as the probe's own refusal, never a silent pass.
         if (
           (kind === "windowsOwned" || kind === "windowsHosted") &&
-          ownedTerminal.hostedAppId === "wintty" &&
-          input === undefined
+          ownedTerminal.hostedAppId === "wintty"
         ) {
-          const token = seamTokenFromEnvironment(process.env)
-          if (token !== undefined) {
-            input = createInjectedInput(createSeamInputMechanism({ token }), "test seam")
+          if (winttySeamToken !== undefined) {
+            winttySeam = createSeamInputMechanism({ token: winttySeamToken })
+            if (input === undefined) input = createInjectedInput(winttySeam, "test seam")
           }
         }
         // 34632: the Windows Wintty viewport route is its default bindings through the seam's terminal-key.
