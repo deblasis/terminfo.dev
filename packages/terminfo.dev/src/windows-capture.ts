@@ -318,6 +318,52 @@ export function selectWindowsCaptureWindow(
   return { selected, ownedWindows }
 }
 
+/**
+ * How long an install waits for a second visible window to leave before it refuses, and how
+ * often it looks. A startup splash is destroyed, not hidden: hosted run 49680165943 refused
+ * with a visible `WinttySplash` (768x519) beside the visible main window, and all 1162 capture
+ * censuses of run 49681197554 contain no splash at all. The bound is a ceiling, not a delay:
+ * one window at the first look returns at once.
+ */
+export const WINDOWS_CAPTURE_SETTLE_MS = 5000
+const WINDOWS_CAPTURE_SETTLE_POLL_MS = 100
+
+/**
+ * Select the capture window, waiting out a startup window that is still up. Only the
+ * "more than one candidate" refusal is retried: zero windows, an unusable expected HWND and an
+ * invalid DPI are failures the wait cannot mend, and they surface at once with the selector's
+ * own wording. The returned wait is what the clock did, for the install line to report.
+ */
+export async function settleWindowsCaptureCensus(
+  winOs: Pick<Win32CaptureOs, "enumerateOwnedWindows">,
+  appPid: number,
+  expectedHwnd: bigint | undefined,
+  settleMs: number | undefined,
+): Promise<{ census: Win32WindowCensus; settledMs: number; enumerations: number }> {
+  const ceiling = settleMs ?? WINDOWS_CAPTURE_SETTLE_MS
+  const started = performance.now()
+  for (let enumerations = 1; ; enumerations++) {
+    let failure: unknown
+    try {
+      const census = selectWindowsCaptureWindow(winOs.enumerateOwnedWindows(appPid), appPid, expectedHwnd)
+      return { census, settledMs: Math.round(performance.now() - started), enumerations }
+    } catch (error) {
+      failure = error
+    }
+    const elapsed = performance.now() - started
+    if (!(failure instanceof Error) || !RIVALS_REFUSAL.test(failure.message) || elapsed >= ceiling) {
+      throw failure
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(WINDOWS_CAPTURE_SETTLE_POLL_MS, ceiling - elapsed)))
+  }
+}
+
+/**
+ * The selector's own "N candidates" refusal for N > 1. Its message names every owned window, so
+ * the refusal that survives the wait still says what was beside the main window.
+ */
+const RIVALS_REFUSAL = /requires one owned visible non-zero-client window .*found (?:[2-9]|[1-9][0-9]+) candidates/
+
 function resolveBunFfi(): FfiModule {
   const mod =
     typeof process.getBuiltinModule === "function"
@@ -520,6 +566,7 @@ export async function createWindowsCapture(
     os,
     assertTerminalOwned,
     ensureVtOutput,
+    settleMs,
     onRetained,
   }: {
     appPid: number
@@ -529,6 +576,11 @@ export async function createWindowsCapture(
     assertTerminalOwned?: () => Promise<void>
     /** Ensures CONOUT$ has VT output processing enabled; defaults to production FFI when `os` is omitted. */
     ensureVtOutput?: () => Promise<{ readonly before: number; readonly after: number; readonly changed: boolean }>
+    /**
+     * How long to wait for a startup window still beside the main one to leave, before the install
+     * refuses. Defaults to WINDOWS_CAPTURE_SETTLE_MS; a test passes a short one so it never sleeps.
+     */
+    settleMs?: number
     onRetained: Parameters<typeof finishCapture>[0]["onRetained"]
   },
 ) {
@@ -538,14 +590,22 @@ export async function createWindowsCapture(
   const winOs = os ?? loadWin32CaptureOs()
   await assertTerminalOwned?.()
   const vtMode = await (ensureVtOutput ?? (os ? undefined : ensureWindowsVirtualTerminalOutput))?.()
-  const installed = selectWindowsCaptureWindow(winOs.enumerateOwnedWindows(appPid), appPid)
+  const { census: installed, settledMs, enumerations } = await settleWindowsCaptureCensus(
+    winOs,
+    appPid,
+    undefined,
+    settleMs,
+  )
   const target = installed.selected.window
   const windowId = formatHwnd(target.hwnd)
+  // The wait is reported only when one was needed, with what the clock did: a reader of a
+  // slow install needs the elapsed time, not the ceiling (@cto 34261).
+  const settled = enumerations > 1 ? ` settledMs=${settledMs} enumerations=${enumerations}` : ""
   if (vtMode !== undefined) {
     process.stderr.write(
       `Windows capture installed: hwnd=${windowId} client=${target.client.width}x${target.client.height} ` +
         `dpi=${target.dpi} stdoutIsTTY=${String(Boolean(process.stdout.isTTY))} ` +
-        `conoutMode=0x${vtMode.before.toString(16)}->0x${vtMode.after.toString(16)}\n`,
+        `conoutMode=0x${vtMode.before.toString(16)}->0x${vtMode.after.toString(16)}${settled}\n`,
     )
   }
   mkdirSync(directory, { recursive: true, mode: 0o700 })
