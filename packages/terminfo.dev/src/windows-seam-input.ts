@@ -48,9 +48,49 @@ export function seamTokenFromEnvironment(env: NodeJS.ProcessEnv): string | undef
   return token
 }
 
+export interface SeamNotificationEntry {
+  readonly id: number
+  readonly title: string
+  readonly body: string
+  readonly surfaceKey: string
+}
+
+export interface SeamNotificationProblem {
+  readonly id: number
+  readonly reason: string
+}
+
+export interface SeamNotificationLog {
+  readonly lastId: number
+  readonly entries: readonly SeamNotificationEntry[]
+  readonly problems: readonly SeamNotificationProblem[]
+}
+
+export interface SeamNotificationInfo {
+  readonly tokenDigest: string
+}
+
+export interface SeamNotificationControl {
+  readonly title: string
+  readonly body: string
+  readonly surfaceKey?: string
+}
+
 export interface SeamInputMechanism extends InputMechanism {
   /** Primary screen row counts from the app's own page list (the scrollback claim). */
   readScreenHistory(): Promise<{ totalLines: number; screenLines: number }>
+  /** SHA-256 of the session token the app's seam was launched with, for channel comparison. */
+  readNotificationInfo(): Promise<SeamNotificationInfo>
+  /** Toast deliveries and failed attempts recorded after `afterId`, with the app's latest id. */
+  readNotificationLog(afterId: number): Promise<SeamNotificationLog>
+  /** Ask the app's real toast sink for a control notification; returns its recorded entry id. */
+  sendNotificationControl(input: SeamNotificationControl): Promise<number>
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/u
+
+function notificationId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1
 }
 
 /** One line in, one line out, strictly one request at a time. */
@@ -197,9 +237,7 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
         !Number.isSafeInteger(screenLines) ||
         screenLines < 0
       ) {
-        throw new SeamInputRefused(
-          `screen-history: reply lacks coherent line counts: ${JSON.stringify(reply)}`,
-        )
+        throw new SeamInputRefused(`screen-history: reply lacks coherent line counts: ${JSON.stringify(reply)}`)
       }
       if (totalLines < screenLines) {
         throw new SeamInputRefused(
@@ -207,6 +245,74 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
         )
       }
       return { totalLines, screenLines }
+    },
+    async readNotificationInfo(): Promise<SeamNotificationInfo> {
+      const reply = await sequence(() => requestNow("notification-info", {}))
+      const tokenDigest = reply.tokenDigest
+      if (typeof tokenDigest !== "string" || !SHA256_HEX.test(tokenDigest)) {
+        throw new SeamInputRefused(`notification-info: reply lacks a sha256 token digest: ${JSON.stringify(reply)}`)
+      }
+      return { tokenDigest }
+    },
+    async readNotificationLog(afterId: number): Promise<SeamNotificationLog> {
+      if (!Number.isSafeInteger(afterId) || afterId < 0) {
+        throw new SeamInputRefused("notification-log: afterId must be a non-negative integer")
+      }
+      const reply = await sequence(() => requestNow("notification-log", { afterId }))
+      const lastId = reply.lastId
+      if (typeof lastId !== "number" || !Number.isSafeInteger(lastId) || lastId < 0) {
+        throw new SeamInputRefused(`notification-log: malformed lastId in ${JSON.stringify(reply)}`)
+      }
+      if (lastId < afterId) {
+        throw new SeamInputRefused(`notification-log: lastId ${String(lastId)} is below afterId ${String(afterId)}`)
+      }
+      if (!Array.isArray(reply.entries) || !Array.isArray(reply.problems)) {
+        throw new SeamInputRefused(`notification-log: malformed reply ${JSON.stringify(reply)}`)
+      }
+      const entries: SeamNotificationEntry[] = reply.entries.map((entry: unknown) => {
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+          throw new SeamInputRefused(`notification-log: malformed entry ${JSON.stringify(entry)}`)
+        }
+        const value = entry as Record<string, unknown>
+        if (
+          !notificationId(value.id) ||
+          value.id <= afterId ||
+          value.id > lastId ||
+          typeof value.title !== "string" ||
+          typeof value.body !== "string" ||
+          typeof value.surfaceKey !== "string"
+        ) {
+          throw new SeamInputRefused(`notification-log: malformed entry ${JSON.stringify(entry)}`)
+        }
+        return { id: value.id, title: value.title, body: value.body, surfaceKey: value.surfaceKey }
+      })
+      const problems: SeamNotificationProblem[] = reply.problems.map((problem: unknown) => {
+        if (typeof problem !== "object" || problem === null || Array.isArray(problem)) {
+          throw new SeamInputRefused(`notification-log: malformed problem ${JSON.stringify(problem)}`)
+        }
+        const value = problem as Record<string, unknown>
+        if (!notificationId(value.id) || value.id <= afterId || value.id > lastId || typeof value.reason !== "string") {
+          throw new SeamInputRefused(`notification-log: malformed problem ${JSON.stringify(problem)}`)
+        }
+        return { id: value.id, reason: value.reason }
+      })
+      return { lastId, entries, problems }
+    },
+    async sendNotificationControl(input: SeamNotificationControl): Promise<number> {
+      if (typeof input.body !== "string" || input.body.length === 0) {
+        throw new SeamInputRefused("notification-control: a non-empty body is required")
+      }
+      const reply = await sequence(() =>
+        requestNow("notification-control", {
+          title: input.title,
+          body: input.body,
+          ...(input.surfaceKey === undefined ? {} : { surfaceKey: input.surfaceKey }),
+        }),
+      )
+      if (!notificationId(reply.id)) {
+        throw new SeamInputRefused(`notification-control: reply lacks a notification id: ${JSON.stringify(reply)}`)
+      }
+      return reply.id
     },
     // The seam places the pointer at the active pane's centre and ignores requested coordinates, so
     // the frame only has to admit the points the adapter bounds-checks.
@@ -227,7 +333,11 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
       })
     },
     async press(button: InputButton) {
-      await sequence(() => (button === 4 || button === 5 ? requestNow("scroll", { notches: button === 4 ? 1 : -1 }) : sendMouse("press", button)))
+      await sequence(() =>
+        button === 4 || button === 5
+          ? requestNow("scroll", { notches: button === 4 ? 1 : -1 })
+          : sendMouse("press", button),
+      )
     },
     async release(button: InputButton) {
       if (button === 4 || button === 5) return

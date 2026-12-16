@@ -84,6 +84,7 @@ import {
 } from "../tty.ts"
 import type { ClipboardTraceEvent, LinuxClipboardAdapter } from "../linux-clipboard.ts"
 import { createNotificationObserver, sendTerminalSideControl } from "../linux-notification.ts"
+import type { SeamNotificationObserverFactory } from "../windows-notification.ts"
 import { qualifyNotificationDefaults, qualifyOuterTerminalRecord } from "../notification-defaults.ts"
 import { createCallLog, readCallLog, withCallLog } from "viprobe"
 import { CAPTURE_BINDING_SUFFIX, captureBinding } from "@terminfo/probe-defs"
@@ -173,7 +174,9 @@ export function createTermProbeSource({
       // stack of every write that addresses that cell, to name which probe step blanked it.
       const traceCell = process.env.TERMINFO_TRACE_WRITE_CELL
       if (traceCell !== undefined && text.includes(`\x1b[${traceCell}H`)) {
-        process.stderr.write(`TRACE_WRITE_CELL ${traceCell}: ${JSON.stringify(text).slice(0, 160)}\n${new Error("trace").stack ?? ""}\n`)
+        process.stderr.write(
+          `TRACE_WRITE_CELL ${traceCell}: ${JSON.stringify(text).slice(0, 160)}\n${new Error("trace").stack ?? ""}\n`,
+        )
       }
       writeTTY(text)
     },
@@ -783,6 +786,8 @@ async function runProbeBatchInRun(
     }
     /** The subject owner's viewport route (34313); only the history rows read it, never the public input fixture. */
     viewportScroll?: ViewportScroll
+    /** Wintty hosted Windows: creates a fresh seam notification fixture for each desktop-notification row. */
+    windowsNotificationObserver?: SeamNotificationObserverFactory
     ownedTerminal?: OwnedTerminal
     /**
      * 34753: the response that asked for this run is gone. Checked between rows and never allowed to
@@ -1757,6 +1762,21 @@ async function runProbeBatchInRun(
         press: (step) => withTTYOperation(() => viewport.press(step), out, verify),
         ...(returnToBottom && { returnToBottom: () => withTTYOperation(returnToBottom, out, verify) }),
         ...(adoptHold && { adoptHold }),
+      }
+    }
+    if (
+      options.windowsNotificationObserver &&
+      (probe.id === "extensions.notifications" || probe.id === "extensions.osc777-notify")
+    ) {
+      const createObserver = options.windowsNotificationObserver
+      probeSource.withNotificationObserver = async (work) => {
+        if (verify) await verify()
+        const observer = await createObserver()
+        try {
+          return await work(observer.fixture)
+        } finally {
+          await observer.close()
+        }
       }
     }
     const notificationReceiptPath = process.env.TERMINFO_NOTIFICATION_FIXTURE_RECEIPT

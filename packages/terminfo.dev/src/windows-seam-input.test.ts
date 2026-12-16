@@ -61,8 +61,27 @@ test("a plain character is a press carrying the text, then a release without it"
   await mechanism(pipe).key("a")
   const sent = pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)
   expect(sent).toEqual([
-    { op: "terminal-key", vk: 0x41, action: "press", ctrl: false, shift: false, alt: false, extended: false, unshifted: 0x61, char: "a" },
-    { op: "terminal-key", vk: 0x41, action: "release", ctrl: false, shift: false, alt: false, extended: false, unshifted: 0x61 },
+    {
+      op: "terminal-key",
+      vk: 0x41,
+      action: "press",
+      ctrl: false,
+      shift: false,
+      alt: false,
+      extended: false,
+      unshifted: 0x61,
+      char: "a",
+    },
+    {
+      op: "terminal-key",
+      vk: 0x41,
+      action: "release",
+      ctrl: false,
+      shift: false,
+      alt: false,
+      extended: false,
+      unshifted: 0x61,
+    },
   ])
 })
 
@@ -280,3 +299,100 @@ test("screen-history refuses incoherent replies instead of guessing a count", as
   await expect(mechanism(refused).readScreenHistory()).rejects.toThrow(/screen-history: history is off/u)
 })
 
+test("notification-info returns the app's channel token digest", async () => {
+  const pipe = new FakePipe()
+  const digest = "a".repeat(64)
+  pipe.answers.set("notification-info", { ok: true, tokenDigest: digest })
+  await expect(mechanism(pipe).readNotificationInfo()).resolves.toEqual({ tokenDigest: digest })
+  expect(pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([{ op: "notification-info" }])
+})
+
+test("notification-info refuses a reply without a sha256 token digest", async () => {
+  const missing = new FakePipe()
+  missing.answers.set("notification-info", { ok: true })
+  await expect(mechanism(missing).readNotificationInfo()).rejects.toThrow(/token digest/u)
+
+  const malformed = new FakePipe()
+  malformed.answers.set("notification-info", { ok: true, tokenDigest: "not-a-digest" })
+  await expect(mechanism(malformed).readNotificationInfo()).rejects.toThrow(/token digest/u)
+})
+
+test("notification-log sends afterId and returns entries, failures and lastId", async () => {
+  const pipe = new FakePipe()
+  pipe.answers.set("notification-log", {
+    ok: true,
+    lastId: 5,
+    entries: [{ id: 3, title: "title", body: "body", surfaceKey: "surface" }],
+    problems: [{ id: 4, reason: "Show threw" }],
+  })
+  await expect(mechanism(pipe).readNotificationLog(2)).resolves.toEqual({
+    lastId: 5,
+    entries: [{ id: 3, title: "title", body: "body", surfaceKey: "surface" }],
+    problems: [{ id: 4, reason: "Show threw" }],
+  })
+  expect(pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([
+    { op: "notification-log", afterId: 2 },
+  ])
+})
+
+test("notification-log refuses malformed entries or a lastId below afterId", async () => {
+  const malformedEntry = new FakePipe()
+  malformedEntry.answers.set("notification-log", {
+    ok: true,
+    lastId: 2,
+    entries: [{ id: "1", title: "t", body: "b", surfaceKey: "" }],
+    problems: [],
+  })
+  await expect(mechanism(malformedEntry).readNotificationLog(0)).rejects.toThrow(/malformed/u)
+
+  const oldEntry = new FakePipe()
+  oldEntry.answers.set("notification-log", {
+    ok: true,
+    lastId: 2,
+    entries: [{ id: 1, title: "t", body: "b", surfaceKey: "" }],
+    problems: [],
+  })
+  await expect(mechanism(oldEntry).readNotificationLog(1)).rejects.toThrow(/malformed/u)
+
+  const behind = new FakePipe()
+  behind.answers.set("notification-log", { ok: true, lastId: 1, entries: [], problems: [] })
+  await expect(mechanism(behind).readNotificationLog(4)).rejects.toThrow(/lastId/u)
+
+  const missing = new FakePipe()
+  missing.answers.set("notification-log", { ok: true })
+  await expect(mechanism(missing).readNotificationLog(0)).rejects.toThrow(/malformed/u)
+})
+
+test("notification-control sends title/body/surfaceKey and returns the recorded id", async () => {
+  const pipe = new FakePipe()
+  pipe.answers.set("notification-control", { ok: true, id: 7 })
+  await expect(
+    mechanism(pipe).sendNotificationControl({ title: "control", body: "nonce", surfaceKey: "seam" }),
+  ).resolves.toBe(7)
+  expect(pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([
+    { op: "notification-control", title: "control", body: "nonce", surfaceKey: "seam" },
+  ])
+
+  const bare = new FakePipe()
+  bare.answers.set("notification-control", { ok: true, id: 8 })
+  await expect(mechanism(bare).sendNotificationControl({ title: "control", body: "nonce" })).resolves.toBe(8)
+  expect(JSON.parse(bare.lines[0] ?? "{}")).toEqual({ op: "notification-control", title: "control", body: "nonce" })
+})
+
+test("notification-control refuses an empty body and surfaces a seam refusal", async () => {
+  const pipe = new FakePipe()
+  await expect(mechanism(pipe).sendNotificationControl({ title: "control", body: "" })).rejects.toThrow(/body/u)
+  expect(pipe.lines).toEqual([])
+
+  const refused = new FakePipe()
+  refused.answers.set("notification-control", { ok: false, error: "notification-control is off" })
+  await expect(mechanism(refused).sendNotificationControl({ title: "control", body: "nonce" })).rejects.toThrow(
+    /notification-control: notification-control is off/u,
+  )
+
+  const malformed = new FakePipe()
+  malformed.answers.set("notification-control", { ok: true })
+  await expect(mechanism(malformed).sendNotificationControl({ title: "control", body: "nonce" })).rejects.toThrow(
+    /notification id/u,
+  )
+})

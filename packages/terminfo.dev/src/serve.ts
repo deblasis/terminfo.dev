@@ -96,7 +96,7 @@ import {
 } from "./capture-calibration.ts"
 import { collectTextQualification, recordTextQualificationTests } from "./text-qualification.ts"
 import { encodeFramePng, retain } from "./capture-core.ts"
-import { muxAttachmentConfigMatches, muxAttachmentVersionMatches } from "./disposable-receipt.ts"
+import { muxAttachmentConfigMatches, muxAttachmentVersionMatches, readDisposableReceipt } from "./disposable-receipt.ts"
 import { ORDINARY_OPEN_COLLECTOR_KEY } from "./ordinary-open-receipt.ts"
 import {
   assertOneProofPerRun,
@@ -130,6 +130,7 @@ import type { ConsoleCellRead } from "./windows-console-cells.ts"
 import { installWindowsInput, WINDOWS_INPUT_ENV } from "./windows-input.ts"
 import { createInjectedInput } from "./input-fixture.ts"
 import { createSeamInputMechanism, seamTokenFromEnvironment } from "./windows-seam-input.ts"
+import { createSeamNotificationObserver, type SeamNotificationObserverFactory } from "./windows-notification.ts"
 import type { TerminalTextRead } from "./darwin-terminal-text.ts"
 import { holdLaunchSettle, stampMsAfterLaunchSettle } from "./launch-settle.ts"
 import {
@@ -182,7 +183,7 @@ function paintOutsideGridRefusal(error: unknown): (Error & CaptureCalibrationRef
  */
 export function isCapturePaintTimeout(error: unknown): boolean {
   const seen = new Set<unknown>()
-  for (let current = error; current instanceof Error && !seen.has(current); ) {
+  for (let current = error; current instanceof Error && !seen.has(current);) {
     seen.add(current)
     if (current.name === "CapturePaintTimeout") return true
     if (current instanceof AggregateError) {
@@ -2014,6 +2015,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       capture = frameUnavailableCapture()
     }
     let ownedTerminal: OwnedTerminal | undefined
+    let windowsNotificationObserver: SeamNotificationObserverFactory | undefined
     let clipboard: OwnedTerminal["clipboard"]
     let attachment: OwnedTerminal["muxAttachmentProof"]
     let batch: Awaited<ReturnType<typeof runProbeBatch>>
@@ -2173,13 +2175,25 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         // through the real handlers, nothing focused, no OS input synthesized. Off unless the launcher
         // armed the seam with a session token; the app refuses a weak one and gates the ops on the same
         // input flag. A connect that fails surfaces as the probe's own refusal, never a silent pass.
-        if (
-          (kind === "windowsOwned" || kind === "windowsHosted") &&
-          ownedTerminal.hostedAppId === "wintty"
-        ) {
+        if ((kind === "windowsOwned" || kind === "windowsHosted") && ownedTerminal.hostedAppId === "wintty") {
           if (winttySeamToken !== undefined) {
             winttySeam = createSeamInputMechanism({ token: winttySeamToken })
             if (input === undefined) input = createInjectedInput(winttySeam, "test seam")
+            let launchLine: string | undefined
+            if (kind === "windowsHosted" && hostedReceipt) {
+              const receipt = readDisposableReceipt(hostedReceipt)
+              const appLaunch = receipt.appLaunch
+              if (appLaunch?.platform === "win32" && appLaunch.argv !== undefined) {
+                launchLine = appLaunch.argv.join(" ")
+              }
+            }
+            const seam = winttySeam
+            windowsNotificationObserver = () =>
+              createSeamNotificationObserver({
+                seam,
+                token: winttySeamToken,
+                ...(launchLine === undefined ? {} : { launchLine }),
+              })
           }
         }
         // 34632: the Windows Wintty viewport route is its default bindings through the seam's terminal-key.
@@ -2189,9 +2203,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         if (viewportKeys) {
           viewportScroll = viewportScrollRoute(
             viewportKeys,
-            input === undefined
-              ? { refusal: "the Wintty test seam input was not installed for this run" }
-              : { input },
+            input === undefined ? { refusal: "the Wintty test seam input was not installed for this run" } : { input },
           )
         }
       }
@@ -2438,6 +2450,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
                 ...(!textCapture && textCellsCapture && { textCellsCapture }),
                 ...(input && { input }),
                 ...(viewportScroll && { viewportScroll }),
+                ...(windowsNotificationObserver && { windowsNotificationObserver }),
                 ...(ownedTerminal && { ownedTerminal }),
                 ...(ownedTerminal?.witnessWindow && { witnessWindow: ownedTerminal.witnessWindow }),
                 ...(ownedTerminal?.observeWrite && { onWrite: ownedTerminal.observeWrite.bind(ownedTerminal) }),

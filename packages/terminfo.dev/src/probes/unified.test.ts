@@ -443,6 +443,77 @@ it.each([
   }
 })
 
+// @failure The collector passes a Windows notification observer option but the batch never exposes it to the
+// two desktop-notification rows, or leaks the observer open after the row returns.
+// @level l1
+// @consumer serve.ts windowsHosted Wintty notification observer -> runProbeBatch -> liveNotificationProbe.
+it("installs the Windows notification fixture on both notification rows and closes it", async () => {
+  const ids = ["extensions.notifications", "extensions.osc777-notify"]
+  const probes = ids.map((id) => ALL_PROBES.find((probe) => probe.id === id)!)
+  const originals = probes.map((probe) => ({
+    term: probe.term,
+    termWrites: probe.termWrites,
+    termNeedsGeometry: probe.termNeedsGeometry,
+  }))
+  const fixture = {
+    control: { nonce: "control-nonce", id: 1 },
+    recordPath: "wintty-seam:notification-log",
+    deadlineMs: 100,
+    terminalBus: { state: "same" as const, reason: "same channel" },
+    profile: { state: "default" as const, reason: "default launch" },
+    cursor: () => 1,
+    readSince: () => ({ entries: [], problems: [] }),
+  }
+  let closed = 0
+  try {
+    for (const probe of probes) {
+      probe.termWrites = "query"
+      probe.termNeedsGeometry = false
+      probe.term = async (source) => {
+        expect(typeof source.withNotificationObserver, probe.id).toBe("function")
+        return await source.withNotificationObserver!(async (observed) => {
+          expect(observed.control).toEqual(fixture.control)
+          expect(observed.recordPath).toBe(fixture.recordPath)
+          expect(observed.terminalBus.state).toBe("same")
+          return {
+            pass: true,
+            response: "{}",
+            note: "fixture notification",
+            observation: { outcome: "supported", assertionType: "notification", note: "fixture" },
+            assertions: [
+              {
+                assertionType: "notification" as const,
+                kind: "positive" as const,
+                expected: "fixture notification",
+                observed: "fixture",
+              },
+            ],
+          }
+        })
+      }
+    }
+    const factory = vi.fn(async () => ({
+      fixture,
+      close: async () => {
+        closed += 1
+      },
+    }))
+    const batch = await runProbeBatch({
+      ids,
+      subject: { kind: "term", id: "wintty", os: "windows", version: "1.4.1" },
+      windowsNotificationObserver: factory,
+    })
+    expect(factory).toHaveBeenCalledTimes(2)
+    expect(closed).toBe(2)
+    for (const id of ids) {
+      const row = batch.results.find((result) => result.featureId === id)
+      expect(row?.status, `${id}: ${JSON.stringify(row)}`).toBe("supported")
+    }
+  } finally {
+    probes.forEach((probe, index) => Object.assign(probe, originals[index]))
+  }
+})
+
 // Exact-version routing is not covered by the generic map-consumption cases above.
 // @failure New versions inherit an audit, or an audited subject loses its declaration.
 it.each([
