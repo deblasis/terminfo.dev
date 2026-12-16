@@ -563,6 +563,21 @@ jobs:
           OUT="$(cygpath -w "$RUNNER_TEMP/measurement-artifacts")"
           bun packages/admin/src/windows-app-qualification.ts "$APP_ID" "$APP" "$OUT"
 
+      - name: Retain the Wintty app log beside the run artifacts
+        if: always() && matrix.id == 'wintty'
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'measurement-artifacts'
+          $roots = Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Temp') -Directory -Filter 'wintty-terminfo-*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
+          $logs = $roots | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter 'ghostty-*.log' -ErrorAction SilentlyContinue } | Sort-Object LastWriteTime -Descending
+          if (-not $logs) {
+            Write-Output 'No Wintty app log found under wintty-terminfo-*; app log unavailable'
+            exit 0
+          }
+          $dest = Join-Path $out 'wintty-app.log'
+          Copy-Item -LiteralPath $logs[0].FullName -Destination $dest -Force
+          Write-Output "Retained Wintty app log: $($logs[0].FullName) -> $dest"
+
       - name: Upload the receipt beside the exact collected run
         if: always() && matrix.id != 'vscode' && matrix.id != 'tabby' && matrix.id != 'conemu'
         uses: actions/upload-artifact@v4

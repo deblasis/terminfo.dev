@@ -332,5 +332,15 @@
     "description": "Native Windows terminal emulator for Cygwin, MSYS2, and Git for Windows.",
     "body": "<p><strong>mintty</strong> is the default terminal emulator shipped with Git for Windows, MSYS2, and Cygwin. It implements xterm-compatible terminal emulation directly on Win32 without relying on Windows Terminal.</p><p>On hosted Windows runners it is measured from the preinstalled Git for Windows binary, with the launch receipt recording the executable hash, <code>mintty --version</code> output, and the runner OS image and version.</p>",
     "platforms": ["windows"]
+  },
+  "wintty": {
+    "label": "Wintty",
+    "slug": "wintty",
+    "kind": "term",
+    "url": "https://wintty.io",
+    "repo": "https://github.com/deblasis/wintty",
+    "description": "Windows terminal built on libghostty: a WinUI 3 shell with a DirectX 12 renderer.",
+    "body": "<p><strong>Wintty</strong> is a native Windows terminal emulator built on <strong>libghostty</strong>, the terminal core of Ghostty: a WinUI 3 shell with a DirectX 12 renderer, tabs, splits and a quick terminal. Its XTVERSION answers with libghostty's own reply (<code>ghostty &lt;version&gt;</code>).</p>",
+    "platforms": ["windows"]
   }
 }
