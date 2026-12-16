@@ -17,6 +17,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync,
 import { createHash } from "node:crypto"
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { once } from "node:events"
+import type { NonDefaultSettingDeclaration } from "@terminfo/probe-defs"
+import NON_DEFAULT_SETTINGS from "./non-default-settings.json" with { type: "json" }
 import { dirname, isAbsolute, join } from "node:path"
 import {
   createProbeRun,
@@ -25,12 +27,14 @@ import {
   readRetainedDaemonProbeResponse,
   removeProbeRun,
   requestDaemonProbe,
+  saveDaemonProbeRun,
   shellQuote,
   stopOwnedDaemon,
   type DaemonRegistration,
   type OwnedDaemon,
   type Run,
 } from "../../terminfo.dev/src/daemon-client.ts"
+import { expiredCollectionRun, rowsFromDraft } from "../../terminfo.dev/src/flush-expired-collection.ts"
 import { homedir } from "node:os"
 import { verifyTerminalIdentity } from "../../terminfo.dev/src/identity-guard.ts"
 import { readWindowsWezTermRows } from "../../terminfo.dev/src/windows-wezterm-text.ts"
@@ -130,7 +134,21 @@ interface AppDef {
     /** Run-scoped files the marker refers to, written once the marker is validated and before the
      * launch. A marker that names a config file needs that file to exist; no other app needs this. */
     prepare?: (run: Run, markerValue: string) => void
+    /** #44175 (@cto bad6bc50): the setting prepare turns on that the app ships off; the run records it with the
+     * config text prepare wrote, read back from the marker file, so a row cannot claim a setting the launch skipped. */
+    nonDefaultSetting?: NonDefaultSettingDeclaration
   }
+}
+
+/** The one declaration per app (non-default-settings.json), shared with the Linux launcher and the macOS CI step. */
+export const APP_NON_DEFAULT_SETTINGS: Readonly<Record<string, NonDefaultSettingDeclaration>> = (() => {
+  const { $comment: _comment, ...apps } = NON_DEFAULT_SETTINGS as Record<string, unknown>
+  return apps as Record<string, NonDefaultSettingDeclaration>
+})()
+
+/** The WezTerm Lua config line that applies a declared setting: "return { enable_kitty_keyboard = true }". */
+export function weztermConfigText(setting: NonDefaultSettingDeclaration): string {
+  return `return { ${setting.setting} = ${setting.value} }\n`
 }
 
 /** Ghostty's disposable config file, named with the run id so the marker satisfies runScopedMarker. */
@@ -496,8 +514,11 @@ const APPS: AppDef[] = [
       executablePath: "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui",
       markerFlag: "--config-file",
       markerValue: weztermConfigPath,
+      // WezTerm ships the kitty keyboard protocol off by default; the app arm runs it on to measure what the
+      // protocol can do, and the rows the setting qualifies carry "off by default (enable_kitty_keyboard = true)".
+      nonDefaultSetting: APP_NON_DEFAULT_SETTINGS.wezterm,
       prepare: (_run, markerValue) => {
-        writeFileSync(markerValue, "return {}\n", { flag: "wx", mode: 0o600 })
+        writeFileSync(markerValue, weztermConfigText(APP_NON_DEFAULT_SETTINGS.wezterm!), { flag: "wx", mode: 0o600 })
       },
       args: (script, markerValue) => [
         "--config-file",
@@ -643,8 +664,9 @@ const APPS: AppDef[] = [
 
 function getAppVersion(app: AppDef): string {
   const plistPath = join(app.appPath, "Contents", "Info.plist")
-  // WezTerm's plist uses a placeholder; the same installed CLI supplies its measured build tag.
-  const cliVersion = app.id === "wezterm"
+  // WezTerm's plist uses a placeholder and Warp's plist drops the "v...stable_NN" form its session reports;
+  // the installed binary supplies the version the terminal itself names (#40851).
+  const cliVersion = app.id === "wezterm" || app.id === "warp"
   const source = cliVersion ? `${app.binaryPath} --version` : plistPath
   try {
     const raw = execFileSync(
@@ -656,12 +678,18 @@ function getAppVersion(app: AppDef): string {
         maxBuffer: 262144,
       },
     ).trim()
-    const version = cliVersion ? /^wezterm (\S+)$/.exec(raw)?.[1] : raw
+    const version = !cliVersion
+      ? raw
+      : app.id === "warp"
+        ? /^Oz (v\S+)$/u.exec(raw)?.[1]
+        : /^wezterm (\S+)$/.exec(raw)?.[1]
     if (!version) {
       throw new Error(
-        cliVersion
-          ? `Expected "wezterm <version>", received ${JSON.stringify(raw)}`
-          : "CFBundleShortVersionString is empty",
+        app.id === "warp"
+          ? `Expected "Oz <version>", received ${JSON.stringify(raw)}`
+          : cliVersion
+            ? `Expected "wezterm <version>", received ${JSON.stringify(raw)}`
+            : "CFBundleShortVersionString is empty",
       )
     }
     return version
@@ -683,7 +711,9 @@ export function expectedAppVersion(
 ): string {
   if (app.versionSource !== "session") return bundleVersion
   if (rex.sessionVersion === undefined) {
-    throw new Error(`${app.name} declares its session as its version source, but the launch recorded no session version`)
+    throw new Error(
+      `${app.name} declares its session as its version source, but the launch recorded no session version`,
+    )
   }
   return rex.sessionVersion
 }
@@ -754,6 +784,13 @@ export function prepareCliLaunch(appId: string, run: Run): PreparedCliLaunch {
     ...recipe.env,
     TERMINFO_RUN_ID: run.id,
     TERMINFO_TERM_FEATURES_LAUNCH: run.id,
+  }
+  if (recipe.nonDefaultSetting) {
+    // The collector records this as the run's nonDefaultSetting; the run-parser checks launchEvidence applies it.
+    env.TERMINFO_NON_DEFAULT_SETTING = JSON.stringify({
+      ...recipe.nonDefaultSetting,
+      launchEvidence: readFileSync(marker.value, "utf8"),
+    })
   }
   if (app.id === "wezterm") {
     env.TERMINFO_TARGET_ID = app.id
@@ -1125,6 +1162,99 @@ function readAlacrittyTtyCustody(tabTty: string, workerPid: number, when: "befor
   return stdout
 }
 
+/**
+ * #45040: a probe cut off after admission keeps what it measured. The daemon's last draft checkpoint
+ * already holds every finished row; this names each unfinished id with the same expiry writer the macOS
+ * measurement workflow uses (killed-mid-probe / never-started), fills the identity the daemon cannot
+ * know from outside (the launched app's version and launch receipt), and retains the result through the
+ * immutable writer. The caller keeps its own cut-off error: the run is incomplete, and says so.
+ */
+export function retainCutOffProbeRun(args: {
+  draftPath: string
+  outputDirectory: string
+  appId: string
+  version: string
+  appLaunch?: unknown
+}): { retained: string | undefined; detail: string } {
+  if (!existsSync(args.draftPath)) {
+    return { retained: undefined, detail: `nothing retained: no draft at ${args.draftPath}` }
+  }
+  const draft = JSON.parse(readFileSync(args.draftPath, "utf8")) as Record<string, unknown>
+  const rawReplies = draft.rawReplies
+  if (typeof rawReplies !== "object" || rawReplies === null || Array.isArray(rawReplies)) {
+    throw new Error(`${args.draftPath}: cut-off draft carries no retained replies`)
+  }
+  if (!Array.isArray(draft.results)) throw new Error(`${args.draftPath}: cut-off draft carries no results`)
+  const selection = JSON.parse(String((rawReplies as Record<string, unknown>)["collector.selection"] ?? "null")) as {
+    ids?: unknown
+  } | null
+  if (!selection || !Array.isArray(selection.ids) || !selection.ids.every((id) => typeof id === "string")) {
+    throw new Error(`${args.draftPath}: cut-off draft names no probe selection, so its missing ids cannot be named`)
+  }
+  const attempt = JSON.parse(
+    String((rawReplies as Record<string, unknown>)["collector.collectionAttempt"] ?? "null"),
+  ) as { startedAt?: unknown } | null
+  const startedAt = typeof attempt?.startedAt === "string" ? attempt.startedAt : undefined
+  if (startedAt === undefined || Number.isNaN(Date.parse(startedAt))) {
+    throw new Error(`${args.draftPath}: cut-off draft has no collection start, so its duration cannot be recorded`)
+  }
+  const fromDraft = rowsFromDraft(draft)
+  // Every row the draft carries stays. Only a selected row with no test was cut off; the expiration
+  // writer re-adds that one with its harness outcome. Rows outside the selection (an environment group,
+  // a gated probe) are the run's own not-executed rows and dropping them would make the run unplaceable.
+  const selected = new Set(selection.ids as string[])
+  const kept = (draft.results as { featureId?: unknown; tests?: unknown }[]).filter(
+    (row) =>
+      typeof row.featureId === "string" &&
+      !(selected.has(row.featureId) && !(Array.isArray(row.tests) && row.tests.length > 0)),
+  )
+  // The last selected row the draft left without a test is the one the poll interrupted; an
+  // unselected row is not part of this attempt and never names that probe.
+  const startedId = (draft.results as { featureId?: unknown; tests?: unknown }[]).findLast(
+    (row) =>
+      typeof row.featureId === "string" &&
+      selected.has(row.featureId) &&
+      !(Array.isArray(row.tests) && row.tests.length > 0),
+  )?.featureId as string | undefined
+  const flushed = expiredCollectionRun({
+    ids: selection.ids as string[],
+    existing: { ...draft, results: kept },
+    ...(startedId !== undefined && { startedId }),
+    collectorDurationMs: Math.max(0, Date.now() - Date.parse(startedAt)),
+  }) as Record<string, unknown>
+  for (const key of ["subject", "identity", "measuredAt", "origin"] as const) {
+    if (flushed[key] === undefined) {
+      throw new Error(
+        `${args.draftPath}: cut-off draft has no ${key}; a daemon from before the #45040 identity ` +
+          `checkpoint cannot label its measured rows`,
+      )
+    }
+  }
+  const origin = flushed.origin as { kind: "collector" } & Record<string, unknown>
+  const run = {
+    ...flushed,
+    origin: { ...origin, ...(args.appLaunch !== undefined && { appLaunch: args.appLaunch }) },
+  }
+  const retained = saveDaemonProbeRun(run as Parameters<typeof saveDaemonProbeRun>[0], args.outputDirectory, {
+    kind: "term",
+    id: args.appId,
+    version: args.version,
+  })
+  const missing = (run.results as { featureId: string; harnessOutcome?: string }[])
+    .filter((row) => row.harnessOutcome !== undefined)
+    .map((row) => row.featureId)
+  // A row counts as finished only when it carries a test result; an untouched not-executed row does not.
+  const measured = fromDraft.finished.length
+  console.error(
+    `  Probe cut off: retained the incomplete run ${retained} (${String(measured)} measured, ` +
+      `${String(missing.length)} missing: ${missing.join(", ")})`,
+  )
+  return {
+    retained,
+    detail: `retained incomplete run ${retained} (${String(measured)} finished, ${String(missing.length)} named missing)`,
+  }
+}
+
 async function probeDaemon(
   daemon: DaemonRegistration,
   options: ProbeOptions,
@@ -1163,11 +1293,36 @@ async function probeDaemon(
   try {
     retained = await readRetainedDaemonProbeResponse(res)
   } catch (error) {
-    if (error instanceof Error && error.name === "DaemonStreamEnded" && options.captureBundleRoot !== undefined) {
-      const recorded = readRecordedDraftFailure(
-        join(options.captureBundleRoot, "artifacts", `${daemon.runId}.draft.json`),
-      )
-      if (recorded !== undefined) throw recorded
+    // #45040: the cut-off error must say what was kept. Every route appends one sentence: the retained
+    // run and its counts, or the exact resource that was missing, so "kept 225 rows" never reads like
+    // "kept nothing".
+    if (error instanceof Error && (error.name === "DaemonStreamEnded" || error.name === "TimeoutError")) {
+      let note: string
+      if (options.captureBundleRoot === undefined) {
+        note = "nothing retained: no capture bundle root"
+      } else {
+        const draftPath = join(options.captureBundleRoot, "artifacts", `${daemon.runId}.draft.json`)
+        // A structured daemon refusal measured nothing, so it stays the answer; anything else that kept
+        // finished rows is retained as an incomplete run before the cut-off error is thrown.
+        const recorded = readRecordedDraftFailure(draftPath)
+        if (recorded !== undefined) throw recorded
+        if (options.outputDirectory === undefined) {
+          note = "nothing retained: no output directory"
+        } else {
+          try {
+            note = retainCutOffProbeRun({
+              draftPath,
+              outputDirectory: options.outputDirectory,
+              appId,
+              version,
+              ...(appLaunch.receipt !== undefined && { appLaunch: appLaunch.receipt }),
+            }).detail
+          } catch (retention) {
+            throw new Error(`${error.message}; the cut-off run was not retained`, { cause: retention })
+          }
+        }
+      }
+      error.message = `${error.message}; ${note}`
     }
     throw error
   }

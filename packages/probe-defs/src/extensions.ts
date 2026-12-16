@@ -1,5 +1,5 @@
 import { sourceNow, sourceRandomUUID } from "./source-clock.ts"
-import { heldOsc720, heldViewportReader } from "./held-viewport-rows.ts"
+import { OSC720_SCROLL_UP, heldOsc720, heldViewportReader } from "./held-viewport-rows.ts"
 import { warpPromptMarkAppResult, type WarpMarkKind } from "./warp-prompt-marks.ts"
 import { createHash } from "node:crypto"
 import { frameDigests } from "./types.ts"
@@ -89,6 +89,7 @@ import {
   cropPositionRefusal,
   collectorRegionRead,
   endCaptureLifecycle,
+  THIRD_DISTINCT_FRAME,
 } from "./region-readback.ts"
 import {
   KITTY_BOUNDS,
@@ -316,7 +317,8 @@ export function hasAuditedOscInterfaceAbsence(
       ctx.backendName === "vt100-rust" &&
       identity?.kind === "native" &&
       identity.engineVersion === "0.16.2" &&
-      auditedAdapterSources(identity, "vt100RustDdabecd4")
+      (auditedAdapterSources(identity, "vt100RustDdabecd4") ||
+        auditedAdapterSources(identity, "vt100RustNullableCursor"))
     )
   }
   if (cohort === "vterm-d2") {
@@ -359,7 +361,8 @@ export function hasAuditedOscInterfaceAbsence(
       identity.engineVersion === "0.26.0" &&
       (auditedAdapterSources(identity, "alacritty23b6874c") ||
         auditedAdapterSources(identity, "alacritty0110") ||
-        auditedAdapterSources(identity, "alacrittyClipboardReads"))
+        auditedAdapterSources(identity, "alacrittyClipboardReads") ||
+        auditedAdapterSources(identity, "alacrittyKittyKeyboard"))
     )
   }
   if (
@@ -899,11 +902,15 @@ function oscColorQueryProbe(id: string, oscCode: number, index?: number): ProbeD
             response: JSON.stringify(state),
           })
         },
-        async (ctx) => oscOutcomeResult(await ctx.queryWithSentinelOutcome(querySeq, pattern), expected),
+        oscCode === 12
+          ? (ctx) => cursorColorQueryApp(ctx, querySeq, pattern, expected)
+          : async (ctx) => oscOutcomeResult(await ctx.queryWithSentinelOutcome(querySeq, pattern), expected),
         "query_reply",
       ),
     ),
     libAssertionType: "query_reply",
+    // #44175 B2: this probe sets a colour after a silent first read, so the terminal must be disposable.
+    ...(oscCode === 12 ? { termWrites: undefined, termNeedsDisposable: true as const } : {}),
     ...(hostInput === undefined
       ? {}
       : { libHostRecipes: [{ recipe: "color-request" as const, query: querySeq, missing: [hostInput] }] }),
@@ -1494,7 +1501,7 @@ function colorResetProbe(id: string, setCode: number, resetCode: number, index?:
             },
           }
         }
-        return colorSetIgnoredResult(response, setCode)
+        return colorSetNotVerifiedResult(response, setCode, resetCode)
       }
       const pass = sameRgbText(restored, original)
       return {
@@ -1551,23 +1558,61 @@ function foregroundValue(response: string): string | null {
   return foregroundReply.exec(response)?.[1] ?? null
 }
 
-function colorSetIgnoredResult(response: string, setCode: number): ProbeCallbackResult {
-  return {
-    pass: false,
-    response,
-    observation: {
-      outcome: "unsupported",
-      assertionType: "query_reply",
-      note: "OSC set did not change the queried color",
-    },
-    assertions: [
-      {
-        assertionType: "query_reply" as const,
-        kind: "negative",
-        expected: `OSC ${setCode} changes the queried color`,
-        observed: response,
+// #44175 B7: a reset probe whose set step did not change the queried colour has no verified setup, so it
+// cannot decide that the reset is unsupported. Zellij 0.46.0 applies the set to its pane colours but forwards
+// the query to the outer terminal, and its stored row was graded Unsupported from exactly this failed setup.
+// The probe-system README's rule is "only unchanged setup declares Untestable (no setup)".
+function colorSetNotVerifiedResult(response: string, setCode: number, resetCode: number): ProbeCallbackResult {
+  return declaredUntestableResult(
+    `Untestable (no setup): OSC ${setCode} did not change the queried colour, so OSC ${resetCode} has no verified setup to reset.`,
+    { response },
+  )
+}
+
+/**
+ * #44175 B2: Alacritty deliberately stays silent on OSC 12 until a colour was set (event.rs, "Ignore cursor
+ * color requests unless it was changed"), and tmux stores it. A silent first read is therefore not a
+ * negative: set a known colour, query it, then reset. A terminal that stays silent after the set keeps its
+ * measured silence.
+ */
+async function cursorColorQueryApp(
+  ctx: TermProbeSource,
+  query: string,
+  pattern: RegExp,
+  expected: string,
+): Promise<ProbeCallbackResult> {
+  const first = await ctx.queryWithSentinelOutcome(query, pattern)
+  if (first.match) return oscOutcomeResult(first, expected)
+  const silence = sentinelSilenceResult(first, expected)
+  if (!silence) return oscOutcomeResult(first, expected)
+  const seed = "rgb:12/34/56"
+  ctx.write(`\x1b]12;${seed}\x07`)
+  try {
+    const after = await ctx.queryWithSentinelOutcome(query, pattern)
+    // The OSC reply pattern has no capture group; read the colour out of the whole matched reply (@dev/3 fbaa6ebc).
+    const colour = after.match
+      ? /rgb:[0-9a-f]{1,4}\/[0-9a-f]{1,4}\/[0-9a-f]{1,4}/i.exec(after.match[0])?.[0]
+      : undefined
+    if (!colour || !sameRgbText(colour, seed)) return silence
+    return {
+      pass: true,
+      response: JSON.stringify({ initial: first.raw, set: after.raw }),
+      observation: {
+        outcome: "supported",
+        assertionType: "query_reply",
+        note: "Answers OSC 12 once a colour is set; the starting cursor colour is not reported",
       },
-    ],
+      assertions: [
+        {
+          assertionType: "query_reply" as const,
+          kind: "positive" as const,
+          expected: `OSC 12 reports ${seed} after a colour is set`,
+          observed: after.raw,
+        },
+      ],
+    }
+  } finally {
+    ctx.write("\x1b]112\x07")
   }
 }
 
@@ -1647,7 +1692,13 @@ async function colorSetupAppCapture(
       { initial: fallback.response, control, setup },
     )
   }
-  if (setup?.observation?.outcome !== "supported") return setup ?? fallback
+  // #44175 (Zellij 0.46.0 OSC 104, @cpo/term d03f5adb): a third distinct frame means the set changed the painted
+  // sample (after != seed), only not into the SGR reference, so setup is not absent either; it joins the Open
+  // branch below rather than failing the run as probe-invalid.
+  const setterChanged =
+    setup?.observation?.outcome === "supported" ||
+    (setup?.observation?.outcome === "inconclusive" && (setup.observation.note ?? "").includes(THIRD_DISTINCT_FRAME))
+  if (!setterChanged) return setup ?? fallback
   // This cut decides absent setup only; a changed setter is not a reset/stack verdict.
   return notTestedResult(
     `Open: OSC ${setCode} colour setup was not proved absent; the reset or colour-stack effect still needs its own readback`,
@@ -1978,6 +2029,100 @@ function windowChangedFraction(frame: ObservationFrame, against: string): number
   return comparison.changedPixels / comparison.totalPixels
 }
 
+type Osc94Reading = { state: number; value: number | null } | null
+
+interface Osc94Readings {
+  before: Osc94Reading
+  control: Osc94Reading
+  secondControl: Osc94Reading
+  indeterminate: Osc94Reading
+  cleared: Osc94Reading
+  restored: Osc94Reading
+  writes: string[]
+}
+
+/** Grade an OSC 9;4 sequence once both arms (stored engine state and a mux's stored fields) have their readings. */
+function osc94ProgressResult(readings: Osc94Readings, controlsPassed: boolean): ProbeCallbackResult {
+  if (!controlsPassed) {
+    return notTestedResult(
+      `${NO_SAME_PATH_CONTROL}: two distinct OSC 9;4 percentage controls did not read back; this reader is not shown to observe the OSC 9;4 path`,
+      readings,
+    )
+  }
+  return parserStateResult(
+    readings.indeterminate?.state === 3 && readings.cleared?.state === 0,
+    "OSC 9;4 stores the last report's state: 3 after 9;4;3, then 0, never no report, after 9;4;0",
+    readings,
+    "Measures stored OSC 9;4 state, not progress display; states 2/4, 100%, stored values for 0/3 and never-reported history are not graded. Incoming reported state is restored; an unset report is left cleared because OSC cannot restore absent history",
+  )
+}
+
+/**
+ * OSC 9;4 measured through a mux's own stored pane-progress fields (#44175 B6). tmux parses 9;4 and exposes
+ * `#{pane_pb_state}`/`#{pane_pb_progress}`, so a tmux pane that stores the controls is Supported even though it draws
+ * no progress bar in the attached terminal — the picture of the outer window said nothing about the pane's own state.
+ */
+export async function measureMuxOsc94Progress(
+  write: (text: string) => void,
+  readProgress: () => Promise<Osc94Reading>,
+): Promise<ProbeCallbackResult> {
+  const before = await readProgress()
+  // Both controls must change this reader, including when the incoming value is already 37.
+  const firstValue = before?.state === 1 && before.value === 37 ? 73 : 37
+  const secondValue = firstValue === 37 ? 73 : 37
+  const writes: string[] = []
+  const feed = (state: number, value: number | null = null) => {
+    const sequence = `\x1b]9;4;${state}${value === null ? "" : `;${value}`}\x07`
+    writes.push(sequence)
+    write(sequence)
+  }
+  let control: Osc94Reading = null
+  let secondControl: Osc94Reading = null
+  let indeterminate: Osc94Reading = null
+  let cleared: Osc94Reading = null
+  let restored: Osc94Reading = null
+  let controlsPassed = false
+  let failed = false
+  let primaryError: unknown
+  try {
+    feed(1, firstValue)
+    control = await readProgress()
+    feed(1, secondValue)
+    secondControl = await readProgress()
+    controlsPassed =
+      control?.state === 1 &&
+      control.value === firstValue &&
+      secondControl?.state === 1 &&
+      secondControl.value === secondValue
+    if (controlsPassed) {
+      feed(3)
+      indeterminate = await readProgress()
+      feed(0)
+      cleared = await readProgress()
+    }
+  } catch (error) {
+    failed = true
+    primaryError = error
+  } finally {
+    try {
+      // A mux's own field cannot restore "never reported" history; that case retains the prior clear cleanup.
+      feed(before?.state ?? 0, before?.value ?? null)
+      restored = await readProgress()
+      if (before && (restored?.state !== before.state || restored.value !== before.value)) {
+        throw new Error(`OSC 9;4 incoming progress restoration failed: ${JSON.stringify({ before, restored })}`)
+      }
+    } catch (error) {
+      if (failed) throw new AggregateError([primaryError, error], "OSC 9;4 measurement and restoration failed")
+      throw error
+    }
+  }
+  if (failed) throw primaryError
+  return osc94ProgressResult(
+    { before, control, secondControl, indeterminate, cleared, restored, writes },
+    controlsPassed,
+  )
+}
+
 /** Original whole-window recipes: qualify capture sensitivity before progress/flash no-change. */
 async function wholeWindowOscAppCapture(
   ctx: TermProbeSource,
@@ -2306,7 +2451,20 @@ async function colorResetAppProbe(
     }
   }
   if (!sameRgbText(changed.rgb, requested)) {
-    return colorSetIgnoredResult(response, spec.setCode)
+    // #44175 (cpo 2026-12-14): the query can be answered by something other than the program under test —
+    // a multiplexer forwards it to the outer terminal, the Windows console layer answers it — so the queried
+    // colour never moves even though the program applied the set to its own panes. Painted cells are the
+    // witness there, and only a painted set that did nothing is Untestable (no setup).
+    if ((spec.setCode === 4 || spec.setCode === 10) && ctx.capture && ctx.captureKind !== "text-cells") {
+      return colorSetupAppCapture(
+        ctx,
+        `extensions.osc${spec.resetCode}`,
+        spec.setCode,
+        reset,
+        colorSetNotVerifiedResult(response, spec.setCode, spec.resetCode),
+      )
+    }
+    return colorSetNotVerifiedResult(response, spec.setCode, spec.resetCode)
   }
   const pass = sameRgbText(restored.rgb, before.rgb)
   return {
@@ -3557,18 +3715,14 @@ function osc720ScrollProbe(): ProbeDefinition["lib"] {
     if (!controlPositionMoved) {
       return notTestedResult("scrollback viewport state", { before, control })
     }
-    ctx.feed("\x1b]720\x07")
+    ctx.feed(OSC720_SCROLL_UP)
     const after = ctx.getScrollback()
+    const state = { command: OSC720_SCROLL_UP, before, after, control }
     if (!sameGeometry(after, before)) {
-      return parserStateResult(
-        null,
-        OSC720_CLAIM,
-        { before, after, control },
-        "The measured sequence changed the buffer geometry",
-      )
+      return parserStateResult(null, OSC720_CLAIM, state, "The measured sequence changed the buffer geometry")
     }
     const pass = after.viewportOffset < before.viewportOffset
-    return parserStateResult(pass, OSC720_CLAIM, { before, after, control })
+    return parserStateResult(pass, OSC720_CLAIM, state)
   }
 }
 
@@ -3631,7 +3785,7 @@ async function osc720ScrollUpTmux(ctx: TermProbeSource): Promise<ProbeCallbackRe
     return open(`the made-up OSC control moved tmux's viewport: offset ${base} -> ${madeUp.viewportOffset}`)
   }
 
-  ctx.write("\x1b]720\x07")
+  ctx.write(OSC720_SCROLL_UP)
   const afterOsc720 = await step("afterOsc720")
   if (!afterOsc720) return open("no cursor-position reply to fence OSC 720")
 
@@ -3763,7 +3917,7 @@ async function osc720ScrollUpApp(ctx: TermProbeSource): Promise<ProbeCallbackRes
           tests: [{ id: "criterion", status: "probe-todo", reason: note }],
         }
       }
-      ctx.write("\x1b]720\x07")
+      ctx.write(OSC720_SCROLL_UP)
       const fence = await ctx.queryCursorPosition()
       const afterOsc720 = await capture({ role: "target", label: "After OSC 720" })
       if (!fence) {
@@ -3898,13 +4052,7 @@ async function osc720ScrollUpApp(ctx: TermProbeSource): Promise<ProbeCallbackRes
       return notTestedResult("terminal reports no viewport offset", reading)
     }
   }
-  ctx.write("\x1b[1;1H\x1b[2K")
-  ctx.write("\x1b]720\x07")
-  const pos = await ctx.queryCursorPosition()
-  return unverifiedEffect(
-    ctx,
-    pos ? "Cursor answered; scrollback viewport was not measured" : "No cursor response after OSC 720",
-  )
+  return unverifiedEffect(ctx, "Scrollback viewport was not measured")
 }
 
 /** A complete DA1 reply (CSI ? <params> c); a truncated `\x1b[?62;` is not a reply. */
@@ -5049,6 +5197,7 @@ function liveClipboardNotTested(refusal?: string): ProbeCallbackResult {
   return {
     pass: false,
     note,
+    hostGap: "no-clipboard-fixture" as const,
     tests: [{ id: "criterion", status: "probe-todo", reason: note }],
   }
 }
@@ -5224,7 +5373,12 @@ function clipboardQueryResult(
 async function liveNotificationProbe(ctx: TermProbeSource, selector: "9" | "777"): Promise<ProbeCallbackResult> {
   if (!ctx.withNotificationObserver) {
     const note = `No owned desktop notification observer for OSC ${selector}`
-    return { pass: false, note, tests: [{ id: "criterion", status: "probe-todo", reason: note }] }
+    return {
+      pass: false,
+      note,
+      hostGap: "no-notification-observer" as const,
+      tests: [{ id: "criterion", status: "probe-todo", reason: note }],
+    }
   }
   type NotificationFixtureArg = Parameters<Parameters<NonNullable<TermProbeSource["withNotificationObserver"]>>[0]>[0]
   let capturedFixture: NotificationFixtureArg | undefined
@@ -5619,6 +5773,19 @@ async function liveClipboardProbe(
       }
       return clipboardQueryResult(outcome, nonce, settled)
     }
+    // Some X11 terminals answer clipboard reads only while focused. Read a positive reply either way,
+    // but require the owned window's focus before silence under a granting profile can decide anything.
+    let focusRefusal: string | undefined
+    if (fixture.readProfile?.profile === "allow" && fixture.realKeyEvent !== undefined) {
+      try {
+        const focus = await ctx.input?.focusRoundTrip?.()
+        if (!focus || focus.focusedWindowIds[2] !== focus.ownedWindowId) {
+          focusRefusal = "Owned terminal focus was not verified before the OSC 52 read"
+        }
+      } catch (error) {
+        focusRefusal = `Owned terminal focus check failed before the OSC 52 read: ${error instanceof Error ? error.message : String(error)}`
+      }
+    }
     const settled = await settledClipboardReply(
       () => ctx.queryWithSentinelOutcome("\x1b]52;c;?\x07", osc52Reply),
       settleOptions,
@@ -5653,6 +5820,15 @@ async function liveClipboardProbe(
             },
           }
         }
+        return {
+          pass: false,
+          response: outcome.raw,
+          note: reason,
+          tests: [{ id: "criterion", status: "probe-todo", reason }],
+        }
+      }
+      if (focusRefusal !== undefined) {
+        const reason = `${writeLead}${focusRefusal}`
         return {
           pass: false,
           response: outcome.raw,
@@ -5943,7 +6119,7 @@ async function clipboardPaste(ctx: TermProbeSource): Promise<ProbeCallbackResult
   const input = ctx.input
   const readInput = ctx.readInput
   if (!input || !readInput) {
-    return notTestedResult(NO_INPUT_ROUTE, { input: false })
+    return notTestedResult(NO_INPUT_ROUTE, { input: false }, "no-owned-input-route")
   }
   if (!ctx.withClipboardFixture) return notTestedResult("owned disposable clipboard paste", { clipboard: false })
   return ctx.withClipboardFixture(async (fixture) => {
@@ -5959,23 +6135,42 @@ async function clipboardPaste(ctx: TermProbeSource): Promise<ProbeCallbackResult
     if (!control) throw new Error("XTEST delivery control failed: plain a did not reach the app")
     const nonce = `terminfo-paste-${sourceRandomUUID(ctx)}`
     await fixture.writeText(nonce)
-    const readPaste = async (enabled: boolean) => {
+    const readPaste = async (enabled: boolean): Promise<string | null> => {
       ctx.write(enabled ? "\x1b[?2004h" : "\x1b[?2004l")
-      const arrival = new RegExp(`\\x1b\\[200~[\\s\\S]*?\\x1b\\[201~|${escapeRegex(nonce)}`)
-      const report = (await readInput(arrival, 1000, () => input.injectKey(route.key)))?.[0]
-      if (!report) {
-        throw new Error(
-          `XTEST ${route.selection} paste ${route.key} did not reach the app after a successful delivery control`,
-        )
-      }
-      return report
+      // #44175 A1: with 2004 on, a frame may arrive split across reads. Accepting the bare nonce lets the
+      // matcher fire before ESC[201~ and keep only the match, losing the prefix and publishing a working
+      // paste as Unsupported. Only a nonce that did NOT follow an opening marker may decide on its own.
+      const arrival = enabled
+        ? new RegExp(`\\x1b\\[200~${escapeRegex(nonce)}\\x1b\\[201~|(?<!\\x1b\\[200~)${escapeRegex(nonce)}`)
+        : new RegExp(`\\x1b\\[200~[\\s\\S]*?\\x1b\\[201~|${escapeRegex(nonce)}`)
+      return (await readInput(arrival, 1000, () => input.injectKey(route.key)))?.[0] ?? null
     }
     let failed = false
     let primary: unknown
     try {
       const reset = await readPaste(false)
+      if (reset === null) {
+        throw new Error(
+          `XTEST ${route.selection} paste ${route.key} did not reach the app after a successful delivery control`,
+        )
+      }
       const report = await readPaste(true)
       const resetAgain = await readPaste(false)
+      if (resetAgain === null) {
+        throw new Error(
+          `XTEST ${route.selection} paste ${route.key} did not reach the app after a successful delivery control`,
+        )
+      }
+      if (report === null) {
+        // #44175 A1: a frame that opened before the deadline and never closed is an invalid measurement,
+        // not evidence that paste is unsupported.
+        return {
+          ...methodUnavailable(
+            "Paste with 2004 on produced no complete frame before the deadline; a frame opened with ESC[200~ and never closed is invalid, not Unsupported",
+          ),
+          response: JSON.stringify({ reset, report, resetAgain }),
+        }
+      }
       if (reset !== nonce || resetAgain !== nonce || (report !== nonce && report !== `\x1b[200~${nonce}\x1b[201~`)) {
         return {
           ...methodUnavailable("Paste framing lacks exact raw reset controls or a complete target nonce"),
@@ -6893,10 +7088,8 @@ const extensionDefinitions: ProbeDefinition[] = [
         }
         return parserStateResult(null, expected, state, `${encoding}; independent color-channel calibration was absent`)
       },
-      // The row's claim is the one sgr.fg.truecolor states: the exact RGB is kept. A state read
-      // decides where the terminal answers one; otherwise the row runs sgr.fg.truecolor's own pixel
-      // arm, found by id through COLOUR_UMBRELLAS, with its controls, multiplexer demotion and
-      // sibling witness (@cto a7fb82cc and e9641d54, #33104). This fallback runs only with no capture.
+      // COLOUR_UMBRELLAS gives this row the pixel controls and screenshot requirement of
+      // sgr.fg.truecolor. The status reply alone cannot show what the terminal painted.
       sgrTermReadback(
         "extensions.truecolor",
         "\x1b[38;2;255;128;0m",
@@ -9506,21 +9699,17 @@ const extensionDefinitions: ProbeDefinition[] = [
           }
         }
         if (failed) throw primaryError
-        const raw = { before, control, secondControl, indeterminate, cleared, restored, writes }
-        if (!controlsPassed) {
-          return notTestedResult(
-            `${NO_SAME_PATH_CONTROL}: two distinct OSC 9;4 percentage controls did not read back; this reader is not shown to observe the OSC 9;4 path`,
-            raw,
-          )
-        }
-        return parserStateResult(
-          indeterminate?.state === 3 && cleared?.state === 0,
-          "OSC 9;4 stores the last report's state: 3 after 9;4;3, then 0, never no report, after 9;4;0",
-          raw,
-          "Measures stored OSC 9;4 state, not progress display; states 2/4, 100%, stored values for 0/3 and never-reported history are not graded. Incoming reported state is restored; an unset report is left cleared because OSC cannot restore absent history",
+        return osc94ProgressResult(
+          { before, control, secondControl, indeterminate, cleared, restored, writes },
+          controlsPassed,
         )
       },
-      (ctx) => wholeWindowOscAppCapture(ctx, "progress"),
+      // #44175 B6: a tmux pane reads its own stored 9;4 state instead of the outer window's picture; other
+      // terminal apps keep the pixel capture.
+      (ctx) =>
+        ctx.readMuxProgress
+          ? measureMuxOsc94Progress((text) => ctx.write(text), ctx.readMuxProgress)
+          : wholeWindowOscAppCapture(ctx, "progress"),
       null,
     ),
     termNeedsGeometry: true,
@@ -10031,16 +10220,11 @@ const extensionDefinitions: ProbeDefinition[] = [
     null,
   ),
 
-  // OSC 3008 — systemd context
+  // The report routes own the write and its cleanup. A cursor position never reads context state.
   probe(
     "extensions.osc3008-context",
-    noSamePathControl("\x1b]3008;type=test\x07"),
-    async (ctx) => {
-      ctx.write("\x1b[1;1H\x1b[2K")
-      ctx.write("\x1b]3008;type=test\x07")
-      const pos = await ctx.queryCursorPosition()
-      return unmeasuredCellResult(pos, "OSC 3008 systemd context")
-    },
+    () => notTestedResult("OSC 3008 has no qualified context or command-report reader", {}),
+    () => notTestedResult("OSC 3008 has no qualified context or command-report reader", {}),
     null,
   ),
 
@@ -10383,6 +10567,13 @@ const OSC_PASS_THROUGH_DECLARATIONS: Readonly<
   "extensions.osc-633-vscode": { backend: "xterm", reason: OSC_PASS_THROUGH_REASON },
 }
 
+const OSC3008_CONTEXT_START = "3008;start=terminfo-probe;type=command"
+const OSC3008_REPORT_TARGET = {
+  code: { kind: "osc", code: "3008" } as const,
+  feed: `\x1b]${OSC3008_CONTEXT_START}\x1b\\`,
+  cleanup: "\x1b]3008;end=terminfo-probe\x1b\\",
+}
+
 // The default is the library's job. Phase 1 assigns ten commands to the app;
 // the OSC 52 follow-on assigns clipboard/write only on the audited xterm route.
 const APP_JOB_OSCS: Readonly<Record<string, string>> = {
@@ -10393,7 +10584,7 @@ const APP_JOB_OSCS: Readonly<Record<string, string>> = {
   "extensions.osc7-cwd": "7;file://localhost/terminfo-cwd",
   "extensions.osc633-p": "633;P;Cwd=/terminfo-cwd",
   "extensions.osc176-app-id": "176;terminfo-test",
-  "extensions.osc3008-context": "3008;start=id=terminfo-test",
+  "extensions.osc3008-context": OSC3008_CONTEXT_START,
   "extensions.osc440-audio": "440;bell.wav",
   "extensions.osc555-flash": "555",
   "extensions.osc666-termprop": "666;test-prop=value",
@@ -10479,7 +10670,9 @@ function appJobHandoff(
   // while the handled title command applies without adding an entry in this same cell's run.
   const reported = unhandledSequenceVerdict(
     ctx,
-    { feed: `\x1b]${target}\x07`, code: { kind: "osc", code: target.replace(/;.*/, "") } },
+    featureId === "extensions.osc3008-context"
+      ? OSC3008_REPORT_TARGET
+      : { feed: `\x1b]${target}\x07`, code: { kind: "osc", code: target.replace(/;.*/, "") } },
     control,
     state,
   )
@@ -10696,8 +10889,10 @@ function declaredD2InterfaceAbsence(
 
 // CTO Kitty 16:50: shell3/reset2 already use the generic OSC report consumer.
 // These six uncovered routes use their own literal payload and the same canonical controls.
-const KITTY_D2_NEGATIVES: Readonly<Record<string, { readonly feed: string; readonly code: UnhandledSequence }>> = {
-  "extensions.osc3008-context": { feed: "\x1b]3008;type=test\x07", code: { kind: "osc", code: "3008" } },
+const KITTY_D2_NEGATIVES: Readonly<
+  Record<string, { readonly feed: string; readonly code: UnhandledSequence; readonly cleanup?: string }>
+> = {
+  "extensions.osc3008-context": OSC3008_REPORT_TARGET,
   "extensions.osc176-app-id": { feed: "\x1b]176;terminfo-test\x07", code: { kind: "osc", code: "176" } },
   "extensions.osc440-audio": { feed: "\x1b]440;bell.wav\x07", code: { kind: "osc", code: "440" } },
   "extensions.osc555-flash": { feed: "\x1b]555\x07", code: { kind: "osc", code: "555" } },

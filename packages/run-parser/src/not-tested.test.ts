@@ -145,6 +145,105 @@ describe("collected current runs", () => {
     draft.origin = { kind: "collector" }
     return { ...draft, subject }
   }
+  it.each([
+    ["macos", "real-surface input injection (XTEST/CGEvent)", "probe-todo"],
+    ["macos", "no permitted pointer route: owned-host rule and hosted no-input rule", "probe-todo"],
+    ["macos", "Untestable (no way): no app state available for this sequence", "untestable"],
+    ["linux", "real-surface input injection (XTEST/CGEvent)", "untestable"],
+  ] as const)("reads the retained %s input gap %s as %s", (os, reason, status) => {
+    const run = current()
+    const attempt = { scope: "probe" as const, startedAt: "2026-10-05T00:00:00.000Z" }
+    run.results[0] = {
+      featureId: "alpha",
+      status: "untestable",
+      criterionBranch: "headless-observable-review",
+      reason,
+      attempt,
+      tests: [{ id: "declared-untestable", status: "untestable", reason, attempt, assertionRefs: [] }],
+    }
+    const raw = JSON.stringify({ ...run, subject: { ...run.subject, os } })
+    const loaded = parseRun("stored.json", raw, catalog, new Map([[suite.probeHash, currentSuite]]))
+    expect(loaded.results?.[0]).toMatchObject({ status, reason, attempt, tests: [{ status, reason, attempt }] })
+    expect(loaded.sha256).toBe(createHash("sha256").update(raw).digest("hex"))
+  })
+  // #45464 (@cto b61d1222 finding 2): the evidence reader refuses an unparsable measuredAt by name, so rule (b)
+  // can never be quietly switched off by a bad date downstream.
+  it("refuses a run whose measuredAt cannot be parsed, naming the field", () => {
+    const run = current()
+    const raw = JSON.stringify({ ...run, measuredAt: "not-a-date" })
+    expect(() => parseRun("stored.json", raw, catalog, new Map([[currentSuite.probeHash, currentSuite]]))).toThrow(
+      /invalid measuredAt/,
+    )
+  })
+  it("reopens a retained App flag declaration whose screenshot check never ran", () => {
+    const id = "text.wide.emoji-flags"
+    const ids = [id, "beta", "gamma"]
+    const manifest = { ...currentSuite, catalogIds: ids, probes: { ...currentSuite.probes, term: ids } }
+    const run = current()
+    const attempt = { scope: "probe" as const, startedAt: "2026-10-05T00:00:00.000Z" }
+    const reason =
+      "Flag drawing needs a screenshot route: a cursor advance of two cannot tell one flag from two narrow letters"
+    run.results[0] = {
+      featureId: id,
+      status: "untestable",
+      criterionBranch: "headless-observable-review",
+      reason,
+      attempt,
+      tests: [{ id: "declared-untestable", status: "untestable", reason, attempt, assertionRefs: [] }],
+    }
+    const raw = JSON.stringify(run)
+    const loaded = parseRun("flags.json", raw, ids, new Map([[manifest.probeHash, manifest]]))
+    expect(loaded.results?.[0]).toMatchObject({ status: "probe-todo", reason, tests: [{ status: "probe-todo" }] })
+    expect(loaded.sha256).toBe(createHash("sha256").update(raw).digest("hex"))
+  })
+  const missingLocale = "The run does not name its locale, so the width a program expects is unknown"
+  it.each([
+    ["windows", missingLocale, "probe-todo"],
+    ["windows", "ja_JP.UTF-8 is a CJK locale, where C libraries disagree on ambiguous width", "untestable"],
+    ["linux", missingLocale, "untestable"],
+  ] as const)("reads a retained %s ambiguous-width declaration with %s as %s", (os, reason, status) => {
+    const id = "unicode.east-asian-ambiguous"
+    const ids = [id, "beta", "gamma"]
+    const manifest = { ...currentSuite, catalogIds: ids, probes: { ...currentSuite.probes, term: ids } }
+    const run = current()
+    const attempt = { scope: "probe" as const, startedAt: "2026-10-05T00:00:00.000Z" }
+    run.results[0] = {
+      featureId: id,
+      status: "untestable",
+      criterionBranch: "headless-observable-review",
+      reason,
+      attempt,
+      tests: [{ id: "declared-untestable", status: "untestable", reason, attempt, assertionRefs: [] }],
+    }
+    const raw = JSON.stringify({ ...run, subject: { ...run.subject, os } })
+    const loaded = parseRun("width.json", raw, ids, new Map([[manifest.probeHash, manifest]]))
+    expect(loaded.results?.[0]).toMatchObject({ status, reason, attempt, tests: [{ status, reason, attempt }] })
+    expect(loaded.sha256).toBe(createHash("sha256").update(raw).digest("hex"))
+  })
+  it.each([
+    ["com.microsoft.VSCode", "1.147.0", "extensions.osc720-scroll-up", "probe-todo"],
+    ["cursor", "3.32.4", "extensions.osc720-scroll-up", "probe-todo"],
+    ["cursor", "3.32.3", "extensions.osc720-scroll-up", "untestable"],
+    ["cursor", "3.32.4", "erase.screen.scrollback", "untestable"],
+  ] as const)("reads a retained %s %s declaration for %s as %s", (id, version, featureId, status) => {
+    const ids = [featureId, "beta", "gamma"]
+    const manifest = { ...currentSuite, catalogIds: ids, probes: { ...currentSuite.probes, term: ids } }
+    const run = current()
+    const reason = "no pane read on this app"
+    const attempt = { scope: "probe" as const, startedAt: "2026-10-05T00:00:00.000Z" }
+    run.results[0] = {
+      featureId,
+      status: "untestable",
+      criterionBranch: "headless-observable-review",
+      reason,
+      attempt,
+      tests: [{ id: "declared-untestable", status: "untestable", reason, attempt, assertionRefs: [] }],
+    }
+    const raw = JSON.stringify({ ...run, subject: { ...run.subject, id, version, os: "macos" } })
+    const loaded = parseRun("editor.json", raw, ids, new Map([[manifest.probeHash, manifest]]))
+    expect(loaded.results?.[0]).toMatchObject({ status, reason, attempt, tests: [{ status, reason, attempt }] })
+    expect(loaded.sha256).toBe(createHash("sha256").update(raw).digest("hex"))
+  })
   it.each(["captured", "empty-selection"])(
     "decodes stored statuses while retaining the exact %s document and its digest",
     (kind) => {
@@ -180,6 +279,16 @@ describe("collected current runs", () => {
       })
     },
   )
+  // #45070: a current draft that schedules probes must name where the schedule came from.
+  it("refuses a current draft that records a selection without its source", () => {
+    const run = current()
+    recordCollectorSelection(run, [catalog[0]!])
+    delete run.rawReplies["collector.selectionSource"]
+    const source = JSON.stringify(run, null, 2) + "\n"
+    expect(() => decodeCollectorDraft("stored.json", source, currentSuite, run.sourceRevision)).toThrow(
+      "collector.selectionSource",
+    )
+  })
   // v1-v3 fixtures cannot detect a current reader/writer retaining the displaced wire names.
   // This pending-only run claims no successful measurement or native qualification.
   // Phase0: historical/live-only fixtures cannot detect lost capture identity in a replay result.
@@ -413,6 +522,103 @@ describe("collected current runs", () => {
     expect(loaded.results).toEqual(raw.results)
     expect(loaded.catalogIds).toEqual(catalog)
   })
+  // The retained wrong-wire negative must reopen without discarding the measured bytes.
+  // The collector tests exercise new captures and cannot detect a stored-grade regression.
+  it.each([
+    ["0.51.1", "linux", ["\x1b]720\x07"], "unsupported", "probe-todo"],
+    ["0.51.1", "linux", ["\x1b]720;3\x07"], "unsupported", "unsupported"],
+    ["0.51.1", "linux", ["\x1b]720\x07", "\x1b]720;3\x07"], "unsupported", "unsupported"],
+    ["0.51.1", "linux", [], "unsupported", "unsupported"],
+    ["0.51.2", "linux", ["\x1b]720\x07"], "unsupported", "unsupported"],
+    ["0.51.1", "macos", ["\x1b]720\x07"], "unsupported", "unsupported"],
+    ["0.51.1", "linux", ["\x1b]720\x07"], "supported", "supported"],
+  ] as const)("reads retained OSC 720 for %s %s with %j and %s as %s", (version, os, writes, status, grade) => {
+    const featureId = "extensions.osc720-scroll-up"
+    const ids = [featureId, "beta", "gamma"]
+    const manifest = { ...currentSuite, catalogIds: ids, probes: { ...currentSuite.probes, term: ids } }
+    const run = current()
+    const attempt = { scope: "probe" as const, startedAt: "2026-10-05T00:00:00.000Z" }
+    const reason = "Measured viewport and wheel control"
+    run.rawReplies[featureId] = JSON.stringify({ writes })
+    run.assertions = [
+      {
+        featureId,
+        kind: status === "supported" ? "positive" : "negative",
+        assertionType: "buffer_state",
+        rawReplyRef: featureId,
+        expected: '{"top":3}',
+        observed: status === "supported" ? '{"top":3}' : '{"top":0}',
+      },
+    ]
+    run.results[0] = {
+      featureId,
+      status,
+      assertionType: "buffer_state",
+      rawReplyRef: featureId,
+      reason,
+      attempt,
+      tests: [{ id: "criterion", status, attempt, assertionRefs: [0] }],
+    }
+    const raw = JSON.stringify({ ...run, subject: { ...run.subject, version, os } })
+    const loaded = parseRun("stored-osc720.json", raw, ids, new Map([[manifest.probeHash, manifest]]))
+    expect(loaded.results?.[0]).toMatchObject({
+      status: grade,
+      reason,
+      attempt,
+      rawReplyRef: featureId,
+      tests: [{ status: grade, attempt, assertionRefs: grade === "probe-todo" ? [] : [0] }],
+    })
+    expect(loaded.assertions).toEqual(run.assertions)
+    expect(loaded.sha256).toBe(createHash("sha256").update(raw).digest("hex"))
+  })
+  const malformedContext = "\x1b]3008;type=test\x07"
+  const contextStart = "\x1b]3008;start=id;type=command\x1b\\"
+  it.each([
+    [{ writes: [malformedContext] }, "unsupported", "probe-todo"],
+    [{ evidence: { body: JSON.stringify({ fed: malformedContext + "X" }) } }, "unsupported", "probe-todo"],
+    [{ writes: [malformedContext, contextStart] }, "unsupported", "unsupported"],
+    [{ writes: [contextStart] }, "unsupported", "unsupported"],
+    [{ writes: [malformedContext] }, "supported", "supported"],
+  ] as const)("reopens only negatives measured with the malformed OSC 3008 payload (%j)", (trace, status, grade) => {
+    const featureId = "extensions.osc3008-context"
+    const ids = [featureId, "beta", "gamma"]
+    const manifest = { ...currentSuite, catalogIds: ids, probes: { ...currentSuite.probes, term: ids } }
+    const run = current()
+    const attempt = { scope: "probe" as const, startedAt: "2026-10-05T00:00:00.000Z" }
+    const reason = "Original context report"
+    run.rawReplies[featureId] = JSON.stringify(trace)
+    run.assertions = [
+      {
+        featureId,
+        kind: status === "supported" ? "positive" : "negative",
+        assertionType: "buffer_state",
+        rawReplyRef: featureId,
+        expected: '{"context":"start"}',
+        observed: '{"context":"original parser report"}',
+      },
+    ]
+    run.results[0] = {
+      featureId,
+      status,
+      assertionType: "buffer_state",
+      rawReplyRef: featureId,
+      reason,
+      attempt,
+      tests: [{ id: "criterion", status, attempt, assertionRefs: [0] }],
+    }
+    const raw = JSON.stringify(run)
+    const loaded = parseRun("stored-osc3008.json", raw, ids, new Map([[manifest.probeHash, manifest]]))
+    expect(loaded.results?.[0]).toMatchObject({
+      status: grade,
+      reason,
+      attempt,
+      rawReplyRef: featureId,
+      tests: [{ status: grade, attempt, assertionRefs: grade === "probe-todo" ? [] : [0] }],
+    })
+    expect(loaded.assertions).toEqual(run.assertions)
+    expect(loaded.sha256).toBe(createHash("sha256").update(raw).digest("hex"))
+  })
+
   it("requires complete catalogue results and accepts a collected run without a seal", () => {
     const parseCurrent = (value: object) =>
       parseRun("current.json", JSON.stringify(value), catalog, new Map([[suite.probeHash, currentSuite]]))

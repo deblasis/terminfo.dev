@@ -26,6 +26,7 @@ import type {
   LibProbeSource,
   TermProbeSource,
   UnhandledSequence,
+  HostGap,
 } from "./types.ts"
 import { evidenceRuntimeIdentity } from "./runtime-identity.ts"
 import { raiseRefusedCapture } from "./refused-capture.ts"
@@ -68,6 +69,11 @@ export const ADAPTER_SOURCE_AUDITS = {
   ghosttyNative140: {
     "packages/ghostty-native/src/index.ts": "35c9e35a5d60625ce1135b65ff38ae9278495a18",
     "packages/ghostty-native/src/backend.ts": "c9956493fc132c3ef6b133544f329d51b7ded5a4",
+  },
+  // Termless a505a2a8 forwards Ghostty's native replies and uses host geometry for window and mouse reports.
+  ghosttyNativeA505a2a8: {
+    "packages/ghostty-native/src/index.ts": "35c9e35a5d60625ce1135b65ff38ae9278495a18",
+    "packages/ghostty-native/src/backend.ts": "1e04ee4c4836a1fe80d75c05fb9c12de04ad12ad",
   },
   kittyH4: {
     "packages/kitty/src/index.ts": "3f207f911646613cdc3d8b04f155f0686a96a077",
@@ -272,6 +278,13 @@ export const ADAPTER_SOURCE_AUDITS = {
     "packages/alacritty/native/src/lib.rs": "ff610d0d58e337627b81277856f63f5c6d263395",
     "src/load-native.ts": "34e142550085450ab02138184626716ad0d6b546",
   },
+  // Termless 0.13.0 enables Kitty keyboard in the native config. The OSC 7/9 interfaces are unchanged.
+  alacrittyKittyKeyboard: {
+    "packages/alacritty/src/index.ts": "b4154cbd6ef4a83ce2cbf3dcf26ff13d645efd05",
+    "packages/alacritty/src/backend.ts": "0de71779cb2e8edd52b3dfb68a6072ef82d1cf81",
+    "packages/alacritty/native/src/lib.rs": "5d3a2c69d4f8e2160097c4fdde6389e166593854",
+    "src/load-native.ts": "34e142550085450ab02138184626716ad0d6b546",
+  },
   wezterm: {
     "packages/wezterm/src/index.ts": "512606c5270ffd0cff55c1b70f5b3eda18a92df0",
     "packages/wezterm/src/backend.ts": "4b376877280d09535bc67a6f99fc5d68b40529e3",
@@ -322,6 +335,11 @@ export const ADAPTER_SOURCE_AUDITS = {
   vt100RustDdabecd4: {
     "packages/vt100-rust/src/index.ts": "3ddb74f3ae1f79bb356952103853232f69211268",
     "packages/vt100-rust/src/backend.ts": "ddabecd4881be4f6b63f1c35f9c2265b53d35df4",
+  },
+  // Termless 0.13.0 returns null for an unreported cursor style. OSC metadata and reply handling are unchanged.
+  vt100RustNullableCursor: {
+    "packages/vt100-rust/src/index.ts": "3ddb74f3ae1f79bb356952103853232f69211268",
+    "packages/vt100-rust/src/backend.ts": "1b4544712ef27c5f7f5432d1488352e9735b3140",
   },
   kitty: {
     "packages/kitty/src/index.ts": "3f207f911646613cdc3d8b04f155f0686a96a077",
@@ -614,11 +632,54 @@ export function collectorIds(value: unknown, key: string): string[] {
   return [...value]
 }
 
-/** Absence is legacy evidence, never an inferred full selection. */
+const SELECTION_SOURCE_KEY = "collector.selectionSource"
+const COHORT_MISSING_KEY = "collector.cohortMissingIds"
+
+/**
+ * Absence is legacy evidence, never an inferred full selection. A stored run that records a selection
+ * but no source reads `source: "unknown"` (#45070): the reader names what it does not know instead of
+ * guessing `cohort`. A malformed source or missing-id list is refused by name.
+ */
 export function readCollectorSelection(rawReplies: Record<string, string>): CollectorSelection | undefined {
   const value = collectorRecord(rawReplies, "collector.selection")
   if (value === undefined) return undefined
-  return { ids: collectorIds(value.ids, "collector.selection") }
+  const ids = collectorIds(value.ids, "collector.selection")
+  const rawSource = rawReplies[SELECTION_SOURCE_KEY]
+  const source: CollectorSelection["source"] | undefined =
+    rawSource === undefined ? "unknown" : rawSource === "cohort" || rawSource === "explicit" ? rawSource : undefined
+  if (source === undefined) {
+    throw new Error(`Invalid ${SELECTION_SOURCE_KEY}: expected "cohort" or "explicit"`)
+  }
+  const rawMissing = rawReplies[COHORT_MISSING_KEY]
+  let cohortMissingIds: string[] | undefined
+  if (rawMissing !== undefined) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawMissing)
+    } catch (cause) {
+      throw new Error(`Invalid ${COHORT_MISSING_KEY}: retained record is not JSON`, { cause })
+    }
+    cohortMissingIds = collectorIds(parsed, COHORT_MISSING_KEY)
+    if (source !== "explicit") {
+      throw new Error(`Invalid ${COHORT_MISSING_KEY}: only an explicit selection omits cohort ids`)
+    }
+  }
+  return { ids, source, ...(cohortMissingIds !== undefined && { cohortMissingIds }) }
+}
+
+/**
+ * One line naming a recorded selection for a reader (#45070): its source, and for an explicit list the
+ * cohort ids it omitted. A stored run from before the source was retained reads "unknown", never a
+ * guessed cohort.
+ */
+export function describeCollectorSelection(selection: CollectorSelection): string {
+  if (selection.source === "unknown") {
+    return `selection source unknown (${selection.ids.length} ids; predates collector.selectionSource)`
+  }
+  if (selection.source === "cohort") return `cohort, ${selection.ids.length} ids`
+  const missing = selection.cohortMissingIds ?? []
+  if (missing.length === 0) return `explicit, ${selection.ids.length} ids (no cohort id omitted)`
+  return `explicit, ${selection.ids.length} of ${selection.ids.length + missing.length}, missing ${missing.join(", ")}`
 }
 
 /** Decode the retained start/outcome without manufacturing a time or a successful result. */
@@ -661,9 +722,29 @@ export function readCollectorAttempt(rawReplies: Record<string, string>): Collec
 const UNSTARTED_PROBE_REASON = "Required probe test has not started"
 const UNSELECTED_PROBE_REASON = "Not selected for this collection; no test was attempted."
 
-export function recordCollectorSelection(draft: RunDraft, ids: readonly string[]): void {
-  draft.rawReplies["collector.selection"] = JSON.stringify({ ids })
-  const selected = new Set(ids)
+/**
+ * Record the schedule a run will follow, and where it came from (#45070). A bare id list with no
+ * `cohort` is the suite's own cohort; passing the cohort names an explicit list and keeps the cohort
+ * ids it omitted, by name. An already-read selection is copied as it stands, `unknown` included.
+ */
+export function recordCollectorSelection(
+  draft: RunDraft,
+  selection: readonly string[] | CollectorSelection,
+  cohort?: readonly string[],
+): void {
+  const record: CollectorSelection = Array.isArray(selection)
+    ? cohort === undefined
+      ? { ids: [...selection], source: "cohort" }
+      : { ids: [...selection], source: "explicit", cohortMissingIds: cohort.filter((id) => !selection.includes(id)) }
+    : { ...selection, ids: [...selection.ids] }
+  draft.rawReplies["collector.selection"] = JSON.stringify({ ids: record.ids })
+  draft.rawReplies[SELECTION_SOURCE_KEY] = record.source
+  if (record.source === "explicit") {
+    draft.rawReplies[COHORT_MISSING_KEY] = JSON.stringify(record.cohortMissingIds ?? [])
+  } else {
+    delete draft.rawReplies[COHORT_MISSING_KEY]
+  }
+  const selected = new Set(record.ids)
   for (const result of draft.results) {
     if (
       result.status === "probe-todo" &&
@@ -761,7 +842,7 @@ export function reportsDecidedOutcome(result: ProbeCallbackResult): boolean {
  */
 export function unhandledSequenceVerdict(
   ctx: LibProbeSource,
-  target: { readonly feed: string } & (
+  target: { readonly feed: string; readonly cleanup?: string } & (
     | { readonly code: UnhandledSequence; readonly codes?: never }
     | { readonly codes: readonly UnhandledSequence[]; readonly code?: never }
   ),
@@ -808,8 +889,14 @@ export function unhandledSequenceVerdict(
     }
   }
   if (qualifying === undefined) return undefined
-  ctx.feed(target.feed)
-  const afterTarget = read()
+  const afterTarget = (() => {
+    try {
+      ctx.feed(target.feed)
+      return read()
+    } finally {
+      if (target.cleanup !== undefined) ctx.feed(target.cleanup)
+    }
+  })()
   const added = afterTarget.slice(qualifying.baseline.length)
   const matches =
     target.code !== undefined
@@ -874,11 +961,12 @@ export function noHostHistoryResult(
  * The probe ran and retained raw state, but this environment exposes no applicable observable for
  * the claim. This is a coverage/applicability record, never a fifth measurement outcome.
  */
-export function notTestedResult(noObservable: string, state: object): NotTestedCoverageResult {
+export function notTestedResult(noObservable: string, state: object, hostGap?: HostGap): NotTestedCoverageResult {
   return {
     pass: false,
     response: JSON.stringify(state),
     note: noObservable,
+    ...(hostGap !== undefined && { hostGap }),
     notTested: { reason: "no-semantic-observable", noObservable },
   }
 }
@@ -1179,38 +1267,6 @@ export async function queryCursorStyle(ctx: TermProbeSource): Promise<number | n
   if (payload === undefined) return null
   const ps = Number(payload)
   return Number.isInteger(ps) ? ps : null
-}
-
-/**
- * Decide a DECSCUSR shape claim from the terminal's own DECRQSS report when it answers, and return
- * null when it stays silent so the caller keeps its existing (pixel) evidence path. A missing
- * readback is never a negative.
- */
-export async function cursorStyleReadbackDecision(
-  ctx: TermProbeSource,
-  sequence: string,
-  expected: number,
-): Promise<ProbeCallbackResult | null> {
-  ctx.write(sequence)
-  try {
-    const ps = await queryCursorStyle(ctx)
-    if (ps === null) return null
-    const pass = ps === expected
-    return {
-      pass,
-      observation: { outcome: pass ? "supported" : "unsupported", assertionType: "query_reply" },
-      assertions: [
-        {
-          assertionType: "query_reply" as const,
-          kind: pass ? "positive" : "negative",
-          expected: `DECRQSS reports cursor style ${expected} after ${sequence}`,
-          observed: String(ps),
-        },
-      ],
-    }
-  } finally {
-    ctx.write("\x1b[0 q")
-  }
 }
 
 /**
@@ -3231,9 +3287,23 @@ export function decrpmEffectNote(ps: DecrpmPs | null, modeNum: number): string {
 }
 
 /**
- * A context with no route to a mode's effect (#38772, @cpo/term 56269cef rule A: a pass has to mean the effect
- * happened). When the terminal said it knows the mode (Ps 1, 2 or 3), the cell is a declared Untestable whose reason
- * starts "Recognized; effect not tested", never Supported; otherwise it stays the open probe it was.
+ * The one prefix of a recognized mode whose effect our test has not checked (#44175, @cto 63037797). The probe
+ * writes it and the site projection reads stored Untestable rows by it, so both import this constant.
+ */
+export const RECOGNIZED_NOT_TESTED_PREFIX = "Recognized; effect not tested: "
+
+/**
+ * The terminal says it knows the mode, but our test has not checked the effect: our gap, so PROBE TODO with the
+ * reading kept in the reason (#44175, @cpo/term 895a76bf, replacing rule A 56269cef, which graded it Untestable).
+ * Never Supported: a pass has to mean the effect happened.
+ */
+export function recognizedNotTestedResult(detail: string, state: object): NotTestedCoverageResult {
+  return notTestedResult(`${RECOGNIZED_NOT_TESTED_PREFIX}${detail}`, state)
+}
+
+/**
+ * A context with no route to a mode's effect (#38772). When the terminal said it knows the mode (Ps 1, 2 or 3),
+ * the cell is a recognized PROBE TODO, never Supported; otherwise it stays the open probe it was.
  */
 export function noEffectRoute(
   ps: DecrpmPs | null,
@@ -3244,9 +3314,7 @@ export function noEffectRoute(
   if (ps === 1 || ps === 2 || ps === 3) {
     const reading =
       query === "DECRPM" ? decrpmEffectNote(ps, modeNum) : `${query} mode ${modeNum} returned ${decrpmReading(ps)}`
-    return declaredUntestableResult(`Recognized; effect not tested: ${reading}, and ${missing}`, {
-      decrpm: decrpmReading(ps),
-    })
+    return recognizedNotTestedResult(`${reading}, and ${missing}`, { decrpm: decrpmReading(ps) })
   }
   return methodUnavailable(`${decrpmEffectNote(ps, modeNum)}; ${missing}`)
 }
@@ -4142,6 +4210,8 @@ export function recordExecutedProbe(input: {
   tests?: ProbeTestInput[]
   criterionBranch?: string
   harnessOutcome?: ProbeResult["harnessOutcome"]
+  /** #45070: the host refusal this probe recorded, when one caused it. */
+  hostGap?: ProbeResult["hostGap"]
   /** The row's declared silence rule; absent is the default rule. */
   silence?: SilenceDeclaration
 }): ProbeResult {
@@ -4228,6 +4298,11 @@ export function recordExecutedProbe(input: {
   return finalizeProbeResult({
     featureId,
     attempt,
+    ...(input.hostGap !== undefined
+      ? { hostGap: input.hostGap }
+      : unqualifiedPointer
+        ? { hostGap: "pointer-not-qualified" as const }
+        : {}),
     ...(input.harnessOutcome
       ? { harnessOutcome: input.harnessOutcome }
       : missingCapture

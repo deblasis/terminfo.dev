@@ -53,6 +53,8 @@ const promptFeatures = [
   "extensions.osc-633-vscode",
 ] as const
 
+const OSC3008_CONTEXT_ID = "terminfo-probe"
+
 type AppSemanticCapability = {
   kind: string
   id: string
@@ -95,32 +97,6 @@ const declarations: readonly AppSemanticCapability[] = [
     reason:
       "Untestable (no way): The selected Alacritty IPC surface reads configuration, not the terminal's parsed feature state. It provides no App-owned readback for this probe's unknown, independently handled, and target controls. This observation route cannot grade the feature; declare it untestable through this apparatus.",
   })),
-  // Remove when either route rule changes: hosted pointer helper installed or owned-host rule changes.
-  // These exact App routes are untestable under the current rules, not feature negatives (CTO2aabe241/fd05a5f1).
-  ...[
-    { id: "ghostty", version: "1.4.0" },
-    { id: "alacritty", version: "0.17.0" },
-    { id: "wezterm", version: "20240203-110809-5046fc22" },
-    { id: "cursor", version: "3.25.9" },
-    { id: "cursor", version: "3.32.4" },
-    { id: "com.microsoft.VSCode", version: "1.142.0" },
-    { id: "com.microsoft.VSCode", version: "1.147.0" },
-    { id: "cmux", version: "0.65.2" },
-    { id: "cmux", version: "0.65.2.2" },
-    { id: "terminal-app", version: "2.15" },
-    { id: "iterm2", version: "3.6.11" },
-  ].flatMap((subject) =>
-    ["extensions.osc22-pointer", "input.kitty-click-events", "modes.utf8-mouse-1005"]
-      // A measured result beats a declaration (@cto b0de55c0): iTerm2's UTF-8 mouse mode read Supported on 26.6.2.
-      .filter((featureId) => !(subject.id === "iterm2" && featureId === "modes.utf8-mouse-1005"))
-      .map((featureId) => ({
-        ...subject,
-        kind: "term",
-        os: "macos",
-        featureId,
-        reason: "no permitted pointer route: owned-host rule and hosted no-input rule",
-      })),
-  ),
   ...[
     { kind: "mux", id: "tmux", version: "3.8", os: "linux" },
     { kind: "mux", id: "screen", version: "5.0.2", os: "linux" },
@@ -260,10 +236,10 @@ const declarations: readonly AppSemanticCapability[] = [
         ["extensions.osc710-font-normal", "710", "710;fixed"],
         // #32889 step 1: the same performer warning already measured for 555 and 710 covers the four
         // host-effect commands. Retained lines, run 2026-11-09T21-33-38-598Z (suite 76c756c56745):
-        // "Unhandled OSC  666 test-prop=value", "Unhandled OSC  3008 type=test",
+        // "Unhandled OSC  666 test-prop=value",
         // "Unhandled OSC  176 terminfo-test", "Unhandled OSC  440 bell.wav".
         ["extensions.osc176-app-id", "176", "176;terminfo-test"],
-        ["extensions.osc3008-context", "3008", "3008;type=test"],
+        ["extensions.osc3008-context", "3008", `3008;start=${OSC3008_CONTEXT_ID};type=command`],
         ["extensions.osc440-audio", "440", "440;bell.wav"],
         ["extensions.osc666-termprop", "666", "666;test-prop=value"],
         ["extensions.osc633-a", "633", "633;A"],
@@ -3554,6 +3530,66 @@ async function readNativeEditorState(input: {
 }
 
 /** Owned App/mux read, with native editor observation selected outside the generic grader. */
+async function readWezTermIconName(input: {
+  write: (text: string) => void
+  readTitle: () => Promise<string>
+  runId: string
+  titleA: string
+  payloadB: string
+  osc1: boolean
+}): Promise<AppSemanticReading> {
+  const { write, readTitle, runId, titleA, payloadB, osc1 } = input
+  const phases: Array<{ selector: number; payload: string; title: string; rereads: number }> = []
+  const set = async (selector: number, payload: string, expected: string, previous: string) => {
+    write(`\x1b]${selector};${payload}\x07`)
+    const { value, rereads } = await settledTitle(readTitle, expected, previous)
+    phases.push({ selector, payload, title: value, rereads })
+    return value
+  }
+  const detail = { titleA, phases }
+  const gap = (reason: string): AppSemanticReading => ({ status: "unavailable", reason, detail })
+  const plain = JSON.stringify([titleA, null])
+  const expected = JSON.stringify([osc1 ? titleA : payloadB, payloadB])
+  let controlled = plain
+  const measured = (title: string, icon: string | null): AppSemanticReading => ({
+    status: "measured",
+    reader: "state",
+    runId,
+    unknown: { before: plain, after: plain },
+    handled: { before: plain, after: controlled, expected: controlled },
+    target: { before: controlled, after: JSON.stringify([title, icon]), expected },
+    detail,
+  })
+
+  // WezTerm exposes the effective title on X11: a nonempty icon takes precedence over the window title.
+  // Clearing the icon reads the underlying title on the same owned window without setting that title.
+  if (osc1) {
+    if ((await set(1, payloadB, payloadB, titleA)) !== payloadB)
+      return gap("OSC 1 did not expose the icon on the owned WezTerm title")
+    const title = await set(1, "", titleA, payloadB)
+    return title === titleA ? measured(title, payloadB) : gap("Clearing OSC 1 did not expose the original window title")
+  }
+
+  const iconControl = `control-${payloadB}`
+  if ((await set(1, iconControl, iconControl, titleA)) !== iconControl)
+    return gap("OSC 1 did not establish an owned icon control")
+  const titleControl = `control-${titleA}`
+  if ((await set(2, titleControl, titleControl, iconControl)) !== iconControl)
+    return gap("Changing the WezTerm title with OSC 2 did not keep the icon visible")
+  if ((await set(1, "", titleControl, iconControl)) !== titleControl)
+    return gap("Clearing OSC 1 did not expose the changed WezTerm title")
+  if ((await set(1, iconControl, iconControl, titleControl)) !== iconControl)
+    return gap("OSC 1 did not re-establish the owned icon control")
+  controlled = JSON.stringify([titleControl, iconControl])
+  if ((await set(0, payloadB, payloadB, iconControl)) !== payloadB)
+    return gap("OSC 0 did not expose its payload on the owned title surface")
+
+  const titleProbe = `window-${payloadB}`
+  const shown = await set(2, titleProbe, titleProbe, payloadB)
+  if (shown === titleProbe) return measured(payloadB, null)
+  return gap("Could not distinguish the OSC 0 icon and window title on the owned surface")
+}
+
 export async function readAppSemanticState(
   input: {
     appId?: string
@@ -3651,6 +3687,9 @@ export async function readAppSemanticState(
         }
         if (set.title !== titleA) {
           return { status: "invalid", reason: "OSC 2 did not set title A", detail: { titleA, prior, set } }
+        }
+        if (input.appId === "wezterm" && set.icon === null) {
+          return readWezTermIconName({ write: input.write, readTitle, runId: input.runId, titleA, payloadB, osc1 })
         }
         input.write(`\x1b]${osc1 ? "1" : "0"};${payloadB}\x07`)
         const after = {
@@ -4482,7 +4521,7 @@ export async function readAppSemanticState(
       }
       const log = openAppCommandLog(capture)
       let phase = 0
-      const readPhase = async (name: string, feed: string) => {
+      const readPhase = async (name: string, feed: string, targetLine = controls?.targetLine) => {
         const offset = log.mark()
         const marker = `${nonce}-${phase++}`
         const sentinel = controls?.sentinel.body.replaceAll("{nonce}", marker) ?? `7655;${marker}`
@@ -4521,7 +4560,7 @@ export async function readAppSemanticState(
               const report = / > (Unhandled OSC  (\d+)(?: .*)?)$/.exec(value)
               const code = report?.[2]
               if (code === controls?.handled.code) throw new Error(`App handled OSC ${code} reported a refusal`)
-              if (code && report?.[1] === controls?.targetLine && code === row.command?.code) return code
+              if (code && report?.[1] === targetLine && code === row.command?.code) return code
               if (report?.[1] === `Unhandled OSC  7654 ${nonce}`) return "7654"
               throw new Error(`Unrecognized App command-report format: ${value}`)
             }
@@ -4545,14 +4584,29 @@ export async function readAppSemanticState(
         )
         if (controls && handled.length) throw new Error(`App handled OSC ${controls.handled.code} reported a refusal`)
         if (title) await until(title, (value) => value === `Q-${nonce}`, "handled title")
+        const contextStart = row.command?.code === "3008"
         const body = row.command
-          ? osc(row.command.body)
+          ? contextStart
+            ? `\x1b]${row.command.body}\x1b\\`
+            : osc(row.command.body)
           : input.featureId === "extensions.osc-633-vscode"
             ? osc("633;A") + osc("633;C") + osc("633;D;17")
             : osc(
                 `633;${letter}${letter === "D" ? ";17" : letter === "E" ? ";echo terminfo" : letter === "P" ? ";Cwd=/terminfo-target" : ""}`,
               )
-        const target = await readPhase("target", body)
+        const target = await (async () => {
+          try {
+            return await readPhase("target", body)
+          } finally {
+            if (contextStart) {
+              await readPhase(
+                "cleanup",
+                `\x1b]3008;end=${OSC3008_CONTEXT_ID}\x1b\\`,
+                `Unhandled OSC  3008 end=${OSC3008_CONTEXT_ID}`,
+              )
+            }
+          }
+        })()
         return {
           status: "measured",
           reader: "report",

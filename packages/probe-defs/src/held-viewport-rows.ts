@@ -6,10 +6,27 @@ import type {
   HeldViewportReading,
   ObservationFrame,
   ProbeCallbackResult,
+  ProbeSubject,
   ReadHeldViewport,
   ReadViewportReference,
   TermProbeSource,
 } from "./types.ts"
+
+/** Two hosted editor launches still need an owned OSC 720 viewport observer (#44175). */
+export function isEditorOsc720ObserverGap(
+  featureId: string,
+  reason: string | undefined,
+  subject: (Pick<ProbeSubject, "kind" | "id" | "os"> & Partial<Pick<ProbeSubject, "version">>) | undefined,
+): boolean {
+  return (
+    featureId === "extensions.osc720-scroll-up" &&
+    reason === "no pane read on this app" &&
+    subject?.kind === "term" &&
+    subject.os === "macos" &&
+    ((subject.id === "com.microsoft.VSCode" && subject.version === "1.147.0") ||
+      (subject.id === "cursor" && subject.version === "3.32.4"))
+  )
+}
 
 /**
  * Hosted macOS Alacritty 0.17.0's default ScrollToTop / ScrollPageUp bindings, the first route whose endpoint
@@ -67,6 +84,8 @@ const ENDPOINT_BOUND_ROUTES: ReadonlySet<string> = new Set([
 export const HELD_ROWS_MIN = 13
 /** Lines of history a row writes beyond the empty-history line; at least this many retained is Supported. */
 const GROWTH = 10
+// rxvt-unicode takes a positive line count. An explicit zero clears scrollback.
+export const OSC720_SCROLL_UP = "\x1b]720;3\x07"
 /** total-lines and ED3 take about 18 raw frames and 10 key posts; the 30 s default wall is too short for them. */
 export const HELD_VIEWPORT_WALL_MS = 90_000
 
@@ -603,7 +622,7 @@ export function heldOsc720(ctx: TermProbeSource, reader: Reader): Promise<ProbeC
     if (bottom.status !== "reference") {
       return () => Promise.resolve(todo(`bottom reference before OSC 720: ${bottom.reason} (${bottom.detail})`, {}))
     }
-    ctx.write("\x1b]720\x07")
+    ctx.write(OSC720_SCROLL_UP)
     const held = await bracket("after OSC 720", "already-held", bottom.frame)
     return async (qualify) => {
       const seen = await qualify(held)

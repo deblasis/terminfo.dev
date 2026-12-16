@@ -448,6 +448,15 @@ await_owned_daemon() {
   return 2
 }
 
+# Zellij's sixel transport can only be observed through an outer terminal that renders sixel.
+validate_mux_outer() {
+  local target=$1 mux=$2
+  case "$target:$mux" in
+    *:|kitty:*|wezterm:zellij) return 0 ;;
+    *) echo "Owned Linux mux outer must be Kitty, or WezTerm for Zellij; got $target for $mux" >&2; return 2 ;;
+  esac
+}
+
 # A mux profile is a documented user option of the multiplexer, measured as a context supplement (#33151, @cto
 # 918fccd1 rule 2). Prints the subject.config the run records for MUX and PROFILE: the default is the empty-config
 # path every default mux run records; Screen truecolor names exactly what its config file says. Any other pair is
@@ -943,7 +952,9 @@ EOF
         echo "Zellij process tree 8 s after the server socket appeared:"
         for stat in /proc/[0-9]*/stat; do
           pid=${stat#/proc/}; pid=${pid%/stat}
-          printf '%s ppid=%s [%s]\n' "$pid" "$(awk '{print $4}' "$stat")" "$(tr '\0' ' ' < "/proc/$pid/cmdline")"
+          IFS= read -r process_stat < "$stat" || continue
+          read -ra fields <<< "${process_stat##*) }"
+          printf '%s ppid=%s [%s]\n' "$pid" "${fields[1]:-}" "$(tr '\0' ' ' < "/proc/$pid/cmdline")"
         done 2>/dev/null
       ) >>"$mux_output/mux-server.log" 2>>"$mux_output/mux-server.log" &
       mux_watcher=$!
@@ -1086,6 +1097,12 @@ if [[ "${1:-}" == "--inside" ]]; then
       # config with nothing in it. Measured 2026-10-07 in wezterm-visual-default-image:
       # --config-file /dev/null -> 2 visible owned windows, `return {}` -> exactly 1. (27892)
       printf 'return {}\n' > "$HOME/wezterm-config.lua"
+      # #44175 (@cto bad6bc50): the setting comes only from packages/admin/src/non-default-settings.json, which the
+      # host hands in as TERMINFO_NON_DEFAULT_SETTING_DECLARATION; the config line is generated from it, never typed.
+      if [[ -n "${TERMINFO_NON_DEFAULT_SETTING_DECLARATION:-}" ]]; then
+        jq -r '"return { \(.setting) = \(.value) }"' <<<"$TERMINFO_NON_DEFAULT_SETTING_DECLARATION" > "$HOME/wezterm-config.lua"
+        non_default_setting_consumed=1
+      fi
       target_launch_args=(--config-file "$HOME/wezterm-config.lua" --config log_unknown_escape_sequences=true)
       target_command_lead=(start --)
       # Measured 2026-10-07: with libglvnd on LD_LIBRARY_PATH and __EGL_VENDOR_LIBRARY_DIRS pointing
@@ -1107,6 +1124,16 @@ if [[ "${1:-}" == "--inside" ]]; then
       ;;
     *) echo "Unknown target id: $target_id" >&2; exit 2 ;;
   esac
+  if [[ -n "${TERMINFO_NON_DEFAULT_SETTING_DECLARATION:-}" ]]; then
+    [[ "${non_default_setting_consumed:-}" == 1 ]] || {
+      echo "non-default setting declared for $target_id but its launch case never applied it" >&2
+      exit 2
+    }
+    # The collector records this as the run's nonDefaultSetting, with the config text as its launch evidence.
+    TERMINFO_NON_DEFAULT_SETTING=$(jq -c --rawfile evidence "$HOME/wezterm-config.lua" '. + {launchEvidence: $evidence}' \
+      <<<"$TERMINFO_NON_DEFAULT_SETTING_DECLARATION")
+    export TERMINFO_NON_DEFAULT_SETTING
+  fi
 
   case "$TERMINFO_CLIPBOARD_PROFILE" in
     default)
@@ -1451,7 +1478,7 @@ if [[ "${1:-}" == "--inside" ]]; then
   export TERMINFO_CLIPBOARD_FIXTURE_RECEIPT=/out/clipboard-fixture.json
   collector_command=(bun --no-env-file "$TERMINFO_RUNNER" test --serve)
   if [[ -n "${TERMINFO_MUX_KIND:-}" ]]; then
-    [[ "$target_id" == kitty ]] || { echo "Owned Linux mux outer must be Kitty" >&2; exit 2; }
+    validate_mux_outer "$target_id" "$TERMINFO_MUX_KIND" || exit 2
     case "$TERMINFO_MUX_KIND" in tmux|screen|herdr|zellij) ;; *) echo "Unknown owned multiplexer: $TERMINFO_MUX_KIND" >&2; exit 2 ;; esac
     export TERMINFO_OUTER_COLOUR_RECORD=/out/outer-colour-record.json
     collector_command=(bash "$runner_dir/linux-container-run.sh" --mux-shell /out)
@@ -1612,7 +1639,10 @@ if [[ "${1:-}" == "--inside" ]]; then
       zellij)
         read -r mux_socket < /out/mux-socket.txt
         "$mux_executable" --version > /out/mux-version.txt
-        mux_version=$(sed -nE 's/^zellij ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' /out/mux-version.txt)
+        mux_version=
+        if [[ $(< /out/mux-version.txt) =~ ^zellij\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          mux_version=${BASH_REMATCH[1]}
+        fi
         ;;
     esac
     [[ -n "$mux_version" ]] || { echo "Owned mux executable did not report its version" >&2; exit 2; }
@@ -1864,7 +1894,7 @@ while [[ "$#" -gt 0 ]]; do
   esac
 done
 [[ -n "$target_id" && -n "$clipboard_profile" && -n "$output_parent" ]] || usage
-[[ -z "$mux_kind" || "$target_id" == kitty ]] || { echo "Owned Linux mux outer must be Kitty" >&2; exit 2; }
+validate_mux_outer "$target_id" "$mux_kind" || exit 2
 mux_profile_config "$mux_kind" "$mux_profile" >/dev/null || exit 2
 case "$target_id" in
   kitty|xterm|ghostty|wezterm|alacritty) ;;
@@ -2134,6 +2164,9 @@ rootless_env=()
 # rather than whatever the launching shell happened to carry. Recorded in observed.json below.
 # #38538 (@cto 08154baf): container_cap_args is empty on rootful and (--cap-add SETGID) only on verified
 # rootless, because xterm calls initgroups when getpwuid(0) resolves and that needs CAP_SETGID in the userns.
+# #44175: the one declaration of a setting the launch turns on (empty when the target has none).
+non_default_setting_declaration=$(jq -c --arg id "$target_id" '.[$id] // empty' \
+  "$vendor_root/packages/admin/src/non-default-settings.json")
 container_id=$(docker create --user "$container_user" --network none --read-only \
   --cap-drop ALL "${container_cap_args[@]}" --security-opt no-new-privileges --pids-limit 128 --memory 2g --cpus 2 \
   --tmpfs "/tmp:rw,nosuid,nodev,mode=1777" \
@@ -2148,6 +2181,7 @@ container_id=$(docker create --user "$container_user" --network none --read-only
   --env "TERMINFO_MUX_KIND=$mux_kind" --env "TERMINFO_MUX_PROFILE=$mux_profile" \
   --env "TERMINFO_DUMP_COMMANDS=${TERMINFO_DUMP_COMMANDS:-}" \
   --env "TERMINFO_TARGET_ID=$target_id" --env "TERMINFO_TARGET_PRESET=$preset" \
+  --env "TERMINFO_NON_DEFAULT_SETTING_DECLARATION=$non_default_setting_declaration" \
   --env "TERMINFO_TARGET_BINARY=$target_binary" --env "TERMINFO_TARGET_VERSION=$target_version" \
   --env "TERMINFO_TARGET_SOURCE_URL=$source_url" --env "TERMINFO_TARGET_SOURCE_SRI=$source_sri" \
   --env "TERMINFO_TARGET_SOURCE_ARCHIVE=$target_source_archive" \

@@ -6,7 +6,7 @@
  * @reach fs-walk vendor/terminfo.dev/.github/workflows/macos-measurement.yml vendor/terminfo.dev/.github/workflows/windows-measurement.yml
  * @testonly none
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { runInNewContext } from "node:vm"
@@ -29,6 +29,36 @@ const BUN = process.versions.bun
     })()
 
 const root = join(import.meta.dirname, "..")
+
+test.each(["macos", "windows"])("%s bootstrap fetches the one non-default-settings declaration", (os) => {
+  const workflow = parse(readFileSync(join(root, `.github/workflows/${os}-measurement.yml`), "utf8"))
+  const bootstrap: string = workflow.jobs[`measure-${os}`].steps[0].run
+  expect(bootstrap).toContain("packages/admin/src/non-default-settings.json")
+  expect(bootstrap).toContain('"$APPARATUS/packages/admin/src"')
+})
+
+test.each(["macos", "windows"])("%s receipt loads before checkout with only the downloaded sources", (os) => {
+  const workflow = parse(readFileSync(join(root, `.github/workflows/${os}-measurement.yml`), "utf8"))
+  const bootstrap: string = workflow.jobs[`measure-${os}`].steps[0].run
+  const sources = bootstrap.match(/for source in (.+?); do/u)?.[1]
+  if (!sources) throw new Error("Missing receipt download list")
+  const directory = mkdtempSync(join(tmpdir(), "hosted-receipt-"))
+  try {
+    for (const file of sources.split(" ")) {
+      mkdirSync(join(directory, dirname(file)), { recursive: true })
+      copyFileSync(join(root, file), join(directory, file))
+    }
+    const result = spawnSync("node", ["--experimental-strip-types", "scripts/hosted-runner-receipt.ts", "--app-argv"], {
+      cwd: directory,
+      input: "terminal\0",
+      encoding: "utf8",
+    })
+    expect(result.status, result.stderr).toBe(0)
+    expect(JSON.parse(result.stdout)).toEqual(["terminal"])
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
 
 test("the Windows workflow admits ConEmu only as an isolated qualification", () => {
   const workflow = parse(readFileSync(join(root, ".github/workflows/windows-measurement.yml"), "utf8"))
@@ -209,7 +239,7 @@ test("a slow bootstrap spends the poll budget: the job clock starts before the f
       },
     })
     expect(result.status, result.stderr).toBe(0)
-    expect(Number(readFileSync(clock, "utf8")) - START, "three fetches and the receipt process ran").toBe(4 * STEP_S)
+    expect(Number(readFileSync(clock, "utf8")) - START, "four fetches and the receipt process ran").toBe(5 * STEP_S)
     const recorded = /^JOB_START_EPOCH=(\d+)$/mu.exec(readFileSync(githubEnv, "utf8"))
     expect(recorded, "the bootstrap recorded the job start").not.toBeNull()
     expect(Number(recorded![1]), "the 4 min bootstrap is inside the budget, not after its start").toBe(START)
@@ -1165,18 +1195,19 @@ test("the hosted terminal-app arm hands the collector command path to its child"
   }
 })
 
-// The actual shared DMG caller must verify Warp before mount/copy, without changing Alacritty's operation.
+// The shared DMG caller verifies pinned archives before mounting them and preserves the Alacritty launch.
 test("shared hosted DMG caller rejects altered pinned bytes before install and preserves Alacritty arguments", async () => {
   const workflow = readFileSync(join(root, ".github/workflows/macos-measurement.yml"), "utf8")
   const source = workflow.split("<<'HOSTED_DMG_INSTALL'\n")[1]?.split("\n          HOSTED_DMG_INSTALL")[0]
   expect(source, "the production shared DMG caller exists").toBeDefined()
-  const bytes = new TextEncoder().encode("altered Warp DMG")
+  const warpVersion = "v0.2026.12.09.08.19.stable_01"
+  const bytes = new TextEncoder().encode("altered DMG")
   const actual = createHash("sha256").update(bytes).digest("hex")
   const launched: string[][] = []
   const retained = new Map<string, string>()
   const run = (app: string) =>
     runInNewContext(`(async () => {${source}\n})()`, {
-      process: { env: { APP_ID: app, RUNNER_TEMP: "/runner", WARP_STABLE_VERSION: "v0.2026.11.18.08.17.stable_05" } },
+      process: { env: { APP_ID: app, RUNNER_TEMP: "/runner", WARP_STABLE_VERSION: warpVersion } },
       Bun: {
         spawn: (argv: string[]) => {
           launched.push(argv)
@@ -1199,7 +1230,8 @@ test("shared hosted DMG caller rejects altered pinned bytes before install and p
       },
     })
   for (const [app, expectedSha256] of [
-    ["warp", "56c7caf4137c41adad30229601aaacd26a19b5a6cee59f82b5ef38381fa41883"],
+    ["warp", "727a732973121f3d23c1c766b73418e5290ac00672eb95201cfbf087799d0c94"],
+    ["ghostty", "3a02075dbd24318d778426af41dee5507d53ecc4578ede96912ec9ce6d18d3e8"],
     ["cmux", "18e8848e19d4e08ff0aefb30f180fdb3eafb3f32f0b361394351a58e505d397f"],
   ]) {
     await expect(run(app!)).rejects.toThrow(`expected ${expectedSha256}, actual ${actual}`)
@@ -1212,7 +1244,7 @@ test("shared hosted DMG caller rejects altered pinned bytes before install and p
         "--fail",
         "--silent",
         "--show-error",
-        "https://releases.warp.dev/stable/v0.2026.11.18.08.17.stable_05/Warp.dmg",
+        `https://releases.warp.dev/stable/${warpVersion}/Warp.dmg`,
         "--output",
         "/runner/Warp.dmg",
       ])

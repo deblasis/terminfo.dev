@@ -21,6 +21,7 @@ import {
   parserStateResult,
   notTestedResult,
   declaredUntestableResult,
+  recognizedNotTestedResult,
   NO_SAME_PATH_CONTROL,
   reviewResult,
   HEADLESS_OBSERVABLE_REVIEW,
@@ -1191,6 +1192,44 @@ const ALT_SCREEN_1049: AltScreenMode = { mode: 1049, clearsOnEnter: true, clears
 const ALT_SCREEN_1047: AltScreenMode = { mode: 1047, clearsOnEnter: false, clearsOnExit: true, savesCursor: false }
 const ALT_SCREEN_47: AltScreenMode = { mode: 47, clearsOnEnter: false, clearsOnExit: false, savesCursor: false }
 
+/**
+ * #45532 case 4b (@cto 8c2560c8): modes 47 and 1047 must act on ONE alternate screen. Text written under
+ * 1047 has to be visible through mode 47 before any exit read; a library that keeps two buffers could read a
+ * false Supported from the wrong one. This runs as its own short sequence after the measured roundtrip, and only
+ * when that roundtrip read Supported, so it cannot disturb the exit-clear read: enter 1047, write the mark,
+ * enter 47, read that row, then leave both.
+ * Returns null when the two modes agree (or when the geometry is too small for the roundtrip to grade anyway).
+ */
+function altScreenSharedWith47(ctx: LibProbeSource): ProbeCallbackResult | null {
+  const rows = ctx.getScrollback().screenLines
+  const cols = ctx.cols
+  const mark = "SHARED47"
+  if (!Number.isSafeInteger(rows) || !Number.isSafeInteger(cols) || rows < 3 || cols < mark.length) return null
+  try {
+    ctx.feed("\x1b[2J\x1b[H\x1b[?1047h")
+    ctx.feed(mark)
+    ctx.feed("\x1b[?47h")
+    const seen = readAlt1049Span(ctx, 0, mark.length)
+    if (seen === mark) return null
+    return notTestedResult(
+      "Open: modes 47 and 1047 showed different alternate screens, so leaving 1047 cannot be credited with clearing the screen the test wrote to.",
+      { seen, mark },
+    )
+  } catch (error) {
+    return alt1049ReadbackInconclusive(
+      "?47 and ?1047 share one alternate screen",
+      "Shared-screen readback failed",
+      error,
+    )
+  } finally {
+    try {
+      ctx.feed("\x1b[?47l\x1b[?1047l\x1b[0m\x1b[2J\x1b[H")
+    } catch {
+      // The roundtrip that follows seeds and clears its own screen; a failed cleanup here is not a verdict.
+    }
+  }
+}
+
 type AlternateReflowPhase = {
   id: "alternate-grow" | "alternate-shrink"
   from: 12 | 20
@@ -1343,17 +1382,56 @@ function altScreenRoundtrip(
     // after the measured restore and reads the marker span: a BLANK span is the clear, ALT-MARK still
     // shown is the feature's own negative, and any other content (a partial clear) is inconclusive by
     // name. No other mode promises an exit clear (#30702).
-    let reentered: string | undefined
-    let reenteredBlank = false
+    // #45532 case 4: DECRST 1047's clear must be read before anything enters the alternate screen again,
+    // through the legacy ?47 access the app path also uses, and only after that access is shown to retain
+    // text. Otherwise a library that clears on ENTRY reads identically blank and passes.
+    const legacyEnter = "\x1b[?47h"
+    const legacyLeave = "\x1b[?47l"
+    const altRetain = "ALT-RETAIN"
+    let alternateAfterExit: string | undefined
+    let alternateAfterExitBlank = false
+    let retention: string | undefined
     if (screen.clearsOnExit) {
-      ctx.feed(enter)
+      ctx.feed(legacyEnter)
       try {
-        reentered = readAlt1049Span(ctx, 0, ALT_1049_MARK.length)
-        reenteredBlank = alt1049SpanBlank(ctx, 0, ALT_1049_MARK.length)
+        alternateAfterExit = readAlt1049Span(ctx, 0, ALT_1049_MARK.length)
+        alternateAfterExitBlank = alt1049SpanBlank(ctx, 0, ALT_1049_MARK.length)
       } catch (error) {
-        return alt1049ReadbackInconclusive(expected, "Re-entered alternate-buffer readback failed", error)
+        return alt1049ReadbackInconclusive(expected, "Alternate-after-exit readback failed", error)
       } finally {
-        ctx.feed(leave)
+        ctx.feed(legacyLeave)
+      }
+      // Qualify that read: the ?47 route must actually switch away from the primary and must keep text
+      // written inside it, or a blank (or mirrored) span proves nothing about DECRST 1047. Painting happens
+      // after the target read, so it cannot erase the evidence.
+      let routeShowsPrimary = false
+      try {
+        ctx.feed(legacyEnter)
+        routeShowsPrimary = readAlt1049Span(ctx, 0, ALT_1049_SEED_A.length) === ALT_1049_SEED_A
+        ctx.feed("\x1b[0m\x1b[2J\x1b[H" + altRetain)
+        ctx.feed(legacyLeave + legacyEnter)
+        retention = readAlt1049Span(ctx, 0, altRetain.length)
+      } catch (error) {
+        return alt1049ReadbackInconclusive(expected, "Alternate-retention readback failed", error)
+      } finally {
+        ctx.feed(legacyLeave)
+      }
+      // Product ruling (@cpo/term 519b8d3d, wording in b61e65dd): without a route that keeps alternate text the
+      // result is To do, never Supported or Unsupported. The two ways that route can fail are named apart, in
+      // the product's own words, because they are different defects in a library: the ?47 access leaving the
+      // primary visible at all, and the alternate losing its text across the re-entry.
+      const qualification = { alternateAfterExit, retention, routeShowsPrimary, seedA, seedB }
+      if (routeShowsPrimary) {
+        return notTestedResult(
+          "Open: CSI ? 47 h left the primary screen visible, so we could not look at the alternate screen after 1047 was left.",
+          qualification,
+        )
+      }
+      if (retention !== altRetain) {
+        return notTestedResult(
+          "Open: text written to the alternate screen was gone after leaving and re-entering it with mode 47, so we cannot tell whether leaving 1047 cleared it.",
+          qualification,
+        )
       }
     }
     const state = {
@@ -1365,7 +1443,7 @@ function altScreenRoundtrip(
       restoredB,
       leaked,
       after,
-      ...(screen.clearsOnExit && { reentered }),
+      ...(screen.clearsOnExit && { alternateAfterExit, retention }),
     }
     const failures: string[] = []
     if (restoredA !== ALT_1049_SEED_A) failures.push("PRIMARY-A not restored")
@@ -1377,18 +1455,18 @@ function altScreenRoundtrip(
     if (screen.savesCursor && !resized && (after.x !== before.x || after.y !== before.y)) {
       failures.push("saved cursor not restored")
     }
-    if (screen.clearsOnExit && reentered === ALT_1049_MARK) {
+    if (screen.clearsOnExit && alternateAfterExit === ALT_1049_MARK) {
       failures.push(
-        `ALT-MARK still shown on re-entry: CSI ? ${screen.mode} l did not clear the alternate buffer on exit`,
+        `ALT-MARK still shown through DECSET47 after exit: CSI ? ${screen.mode} l did not clear the alternate buffer on exit`,
       )
     }
     if (failures.length === 0) {
-      if (screen.clearsOnExit && !reenteredBlank) {
+      if (screen.clearsOnExit && !alternateAfterExitBlank) {
         return parserStateResult(
           null,
           expected,
           state,
-          `Re-entered alternate buffer shows other content, neither blank nor ALT-MARK: ${JSON.stringify(reentered)}`,
+          `Alternate buffer read through DECSET47 after exit shows other content, neither blank nor ALT-MARK: ${JSON.stringify(alternateAfterExit)}`,
         )
       }
       return parserStateResult(true, expected, state, undefined)
@@ -2637,8 +2715,8 @@ const modeDefinitions: ProbeDefinition[] = [
           // @cto c76dd6b9: the DECRPM rule for all nine. Ps 4 (cannot be set) refuses; a clean toggle or a permanently
           // set reply (Ps 3) is recognition, never a pass.
           if (on !== 4 && off !== 4 && ((on === 1 && off === 2) || on === 3 || off === 3)) {
-            return declaredUntestableResult(
-              `Recognized; effect not tested: DECRQM mode 4 reads ${decrpmReading(on)} after CSI 4 h and ${decrpmReading(off)} after CSI 4 l, and the IRM effect needs owned cell readback`,
+            return recognizedNotTestedResult(
+              `DECRQM mode 4 reads ${decrpmReading(on)} after CSI 4 h and ${decrpmReading(off)} after CSI 4 l, and the IRM effect needs owned cell readback`,
               { on: decrpmReading(on), off: decrpmReading(off) },
             )
           }
@@ -2913,8 +2991,18 @@ const modeDefinitions: ProbeDefinition[] = [
   {
     ...probe(
       "modes.altscreen-1047",
-      (ctx) =>
-        altScreenRoundtrip(ctx, ALT_SCREEN_1047, "roundtrip", "?1047 swaps and clears the visible alternate buffer"),
+      (ctx) => {
+        const result = altScreenRoundtrip(
+          ctx,
+          ALT_SCREEN_1047,
+          "roundtrip",
+          "?1047 swaps and clears the visible alternate buffer",
+        )
+        // 4b qualifies a PASS only: a row already To do (or Unsupported) keeps its own named reason, and a
+        // library that keeps two alternate buffers must not earn Supported from the wrong one.
+        if (result.observation?.outcome !== "supported") return result
+        return altScreenSharedWith47(ctx) ?? result
+      },
       async (ctx) => {
         const refusal = captureRefusal(ctx, 3, 8, "?1047 alternate screen")
         if (refusal) return refusal

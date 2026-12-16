@@ -1232,6 +1232,9 @@ describe("explicit Linux image selection", () => {
       join(root, "flake.lock"),
       JSON.stringify({ nodes: { nixpkgs: { locked: { rev: "fixture-nixpkgs" } } } }),
     )
+    // ...and the one non-default-setting declaration the host hands into the container (#44175).
+    mkdirSync(join(root, "packages/admin/src"), { recursive: true })
+    copyFileSync(join(dirname(launcher), "..", "packages/admin/src/non-default-settings.json"), join(root, "packages/admin/src/non-default-settings.json"))
     const fixtureLauncher = join(scripts, "linux-container-run.sh")
     copyFileSync(launcher, fixtureLauncher)
     const frozenBytes = "console.log('fresh frozen collector fixture')\n"
@@ -1510,6 +1513,20 @@ describe("xterm paste route launch arguments", () => {
 })
 
 describe("private finite launch arguments", () => {
+  it.each([
+    ["zellij", "wezterm has only the default preset"],
+    ["tmux", "got wezterm for tmux"],
+  ])("validates WezTerm as the outer for %s before image work", (mux, message) => {
+    const result = spawnSync(
+      "bash",
+      [launcher, "--target", "wezterm", "--preset", "baseline", "--clipboard-profile", "default", "--mux", mux, dir],
+      { encoding: "utf8" },
+    )
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain(message)
+    expect(readdirSync(dir)).toEqual([])
+  })
+
   it("refuses an unknown flag before preparing or building", () => {
     const result = spawnSync(
       "bash",
@@ -2877,7 +2894,7 @@ exit 2
         "selection_env=(); grace_env=(); rootless_env=()",
         '[[ -z "$rootless_host_uid" ]] || rootless_env=(--env "TERMINFO_ROOTLESS_HOST_UID=$rootless_host_uid")',
         'raw=/tmp/raw prep=/tmp/prep run_id=aaa image_id=sha256:img clipboard_profile=default mux_kind="" mux_profile=default',
-        'target_id=screen preset=current target_binary=/bin/screen target_version=5.0.0 source_url=u source_sri=s target_source_archive=a proof_kind="" proof_nar_sri="" proof_revision=""',
+        'target_id=screen preset=current target_binary=/bin/screen target_version=5.0.0 source_url=u source_sri=s target_source_archive=a proof_kind="" proof_nar_sri="" proof_revision="" non_default_setting_declaration=""',
         createBlock,
       ].join("\n")
       const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` }

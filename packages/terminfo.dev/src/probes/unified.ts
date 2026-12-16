@@ -20,6 +20,7 @@ import {
   fontLigatureMuxCoverage,
   withReplyFailureEvidence,
   declaredUntestableResult,
+  isEditorOsc720ObserverGap,
   type ProbeResult,
   type ProbeSubject,
   type RunDraft,
@@ -1522,10 +1523,13 @@ async function runProbeBatchInRun(
       // through the OwnedTerminal record: without this copy every history row fell back to its screenshot arm
       // and declared nothing (0/12 in the peer's faithful replay, @dev/3 REVISE at b48438b96).
       const unavailableReason = options.ownedTerminal?.scrollbackUnavailable
-      if (unavailableReason) probeSource.scrollbackUnavailable = unavailableReason
+      const unobservedEditorOsc720 = isEditorOsc720ObserverGap(probe.id, unavailableReason, options.subject)
+      if (unavailableReason && !unobservedEditorOsc720) probeSource.scrollbackUnavailable = unavailableReason
       // The arm's own missing prerequisite, kept distinct from the declaration above: the rows say what this
       // run could not reach instead of quietly using the screenshot path (8c084f05, A0).
-      const probeTodoReason = options.ownedTerminal?.scrollbackProbeTodo
+      const probeTodoReason =
+        options.ownedTerminal?.scrollbackProbeTodo ??
+        (unobservedEditorOsc720 ? "This run has no owned viewport observer for OSC 720" : undefined)
       if (probeTodoReason) probeSource.scrollbackProbeTodo = probeTodoReason
     }
     if (ownsTerminal && (options.subject?.kind === "term" || options.subject?.kind === "mux")) {
@@ -1559,6 +1563,12 @@ async function runProbeBatchInRun(
         ? options.subject.id
         : undefined)
     if (subjectMux) probeSource.mux = subjectMux
+    // #44175 B6: the tmux pane's own stored OSC 9;4 progress, read through the mux this run verified. Only a
+    // multiplexer subject installs it; an app that happens to run inside tmux keeps its own app row.
+    const readMuxProgress = ownsTerminal ? options.ownedTerminal?.readMuxProgress : undefined
+    if (readMuxProgress && options.subject?.kind === "mux" && subjectMux === "tmux") {
+      probeSource.readMuxProgress = () => withTTYOperation(readMuxProgress, out, verify)
+    }
     const readTitle = ownsTerminal ? options.ownedTerminal?.readTitle : undefined
     if (readTitle) {
       // #33375: the reader installs wherever the owned run has one, for every probe that reads a title. No
@@ -2005,6 +2015,7 @@ async function runProbeBatchInRun(
     }
     options.onCheckpoint?.(batch)
     let callbackTests: ProbeCallbackResult["tests"]
+    let callbackHostGap: ProbeCallbackResult["hostGap"]
     let criterionBranch: string | undefined
     let wallFired = false
     const baseWallMs = probe.wallMs ?? DEFAULT_PROBE_WALL_MS
@@ -2417,6 +2428,7 @@ async function runProbeBatchInRun(
         }
       }
       callbackTests = result.tests
+      callbackHostGap = result.hostGap
       criterionBranch = result.criterionBranch
       if (result.notTested) {
         const reason = result.notTested.reason
@@ -2702,6 +2714,7 @@ async function runProbeBatchInRun(
         tests: callbackTests,
         rawReplyRef: probe.id,
         criterionBranch,
+        hostGap: callbackHostGap,
         ...(wallFired ? { harnessOutcome: "probe-exceeded" as const } : {}),
       }
       const recorded = recordExecutedProbe(recordInput)

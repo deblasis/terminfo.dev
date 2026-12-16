@@ -8,6 +8,7 @@ export {
   LINUX_GHOSTTY_1_4_VIEWPORT_ROUTE,
   WINTTY_WINDOWS_VIEWPORT_ROUTE,
   XTERM_411_VIEWPORT_ROUTE,
+  isEditorOsc720ObserverGap,
 } from "./held-viewport-rows.ts"
 export {
   CAPTURE_BINDING_FORMAT,
@@ -81,6 +82,10 @@ export {
   KNOWN_OBSERVERS,
   REPLY_FAILURE_MATCH_STATES,
   frameDigests,
+  launchEvidenceApplies,
+  type NonDefaultSetting,
+  type NonDefaultSettingDeclaration,
+  type RunNonDefaultSetting,
   type SilenceDeclaration,
   type SilenceRule,
   type KnownObserver,
@@ -375,12 +380,21 @@ export type { EnvironmentGroupId } from "./environment-groups.ts"
 
 export { TEXT_QUALIFICATION_SPEC, TEXT_QUALIFICATION_SHAPES, textQualificationFixtures } from "./text-qualification.ts"
 
-export { PROBE_STATUSES, FEATURE_RESULT_STATUSES, HARNESS_OUTCOMES, isHarnessOutcome } from "./types.ts"
+export {
+  PROBE_STATUSES,
+  FEATURE_RESULT_STATUSES,
+  HARNESS_OUTCOMES,
+  isHarnessOutcome,
+  HOST_GAPS,
+  isHostGap,
+} from "./types.ts"
+export type { HostGap } from "./types.ts"
 export type {
   ProbeStatus,
   FeatureResultStatus,
   ProbeAttempt,
   CollectorSelection,
+  CollectorSelectionSource,
   CollectorAttempt,
   ProbeResult,
   HarnessOutcome,
@@ -389,12 +403,13 @@ export type {
   RunDraft,
   CurrentRun,
 } from "./types.ts"
-export { initializeRunDraft, finalizeProbeResult, POINTER_NOT_QUALIFIED } from "./helpers.ts"
+export { initializeRunDraft, finalizeProbeResult, POINTER_NOT_QUALIFIED, RECOGNIZED_NOT_TESTED_PREFIX } from "./helpers.ts"
 
 export {
   recordExecutedProbe,
   recordCollectionFailure,
   readCollectorSelection,
+  describeCollectorSelection,
   readCollectorAttempt,
   recordCollectorSelection,
   recordCollectorAttempt,
@@ -411,3 +426,4 @@ export {
   type TextQualificationRecipe,
   type TextQualificationAssessment,
 } from "./text-qualification.ts"
+export { HOST_PATH, isRetainedPath, relativizeHostPath, relativizeHostPathsInPlace } from "./host-paths.ts"

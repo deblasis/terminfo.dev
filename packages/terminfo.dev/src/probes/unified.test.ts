@@ -90,40 +90,41 @@ vi.mock("node:fs", async (importOriginal) => {
 
 const linuxGeometrySource = "stty size on a /proc/self/fd reopen of the verified output device" as const
 
-// @failure A ruled Mac pointer row stays TODO, or the declaration leaks into Linux/new versions.
-// Generic declaration cases below have no exact Mac route table; exercise its real selection and fold.
+it("leaves unobserved flag drawing open on the owned App path", async () => {
+  const id = "text.wide.emoji-flags"
+  verifiedBatchFixture()
+  process.stdout.write = (() => true) as typeof process.stdout.write
+  const batch = await runProbeBatch({ ids: [id], ownedTerminal: geometryOwner(measured(24, 80)) })
+  expect(batch.results.find((result) => result.featureId === id)).toMatchObject({
+    status: "probe-todo",
+    reason: expect.stringContaining("Flag drawing needs a screenshot route"),
+  })
+  expect(batch.assertions.filter((assertion) => assertion.featureId === id)).toEqual([])
+})
+
+// @failure An owned pointer route missing from this run reads as a decided App property.
 it.each([
   ["wezterm", "20240203-110809-5046fc22"],
   ["terminal-app", "2.15"],
   ["iterm2", "3.6.11"],
-])(
-  "folds the exact ruled Mac pointer route for %s without changing other platforms or versions",
-  async (app, reviewedVersion) => {
-    const id = "input.kitty-click-events"
-    const definition = ALL_PROBES.find((probe) => probe.id === id)!
-    const original = { term: definition.term, termWrites: definition.termWrites }
-    try {
-      definition.termWrites = "query"
-      definition.term = async () => notTestedResult("No owned pointer delivery", { input: false })
-      for (const [os, version, expected] of [
-        ["macos", reviewedVersion, "untestable"],
-        ["linux", reviewedVersion, "probe-todo"],
-        ["macos", "unreviewed", "probe-todo"],
-      ] as const) {
-        const declarations = appSemanticDeclarations({ kind: "term", id: app, version, os })
-        const batch = await runProbeBatch({ ids: [id], appDeclarations: declarations })
-        const row = batch.results.find((result) => result.featureId === id)
-        expect(row?.status).toBe(expected)
-        if (expected === "untestable") {
-          expect(row?.reason).toBe("no permitted pointer route: owned-host rule and hosted no-input rule")
-        }
-      }
-    } finally {
-      definition.term = original.term
-      definition.termWrites = original.termWrites
-    }
-  },
-)
+])("keeps a missing Mac pointer route open for %s", async (app, reviewedVersion) => {
+  const id = "input.kitty-click-events"
+  const definition = ALL_PROBES.find((probe) => probe.id === id)!
+  const original = { term: definition.term, termWrites: definition.termWrites }
+  try {
+    definition.termWrites = "query"
+    definition.term = async () => notTestedResult("No owned pointer delivery", { input: false })
+    const declarations = appSemanticDeclarations({ kind: "term", id: app, version: reviewedVersion, os: "macos" })
+    const batch = await runProbeBatch({ ids: [id], appDeclarations: declarations })
+    expect(batch.results.find((result) => result.featureId === id)).toMatchObject({
+      status: "probe-todo",
+      reason: "No owned pointer delivery",
+    })
+  } finally {
+    definition.term = original.term
+    definition.termWrites = original.termWrites
+  }
+})
 
 // Requirement (34753 condition 3, 34941): the run's signal reaches a callback that is already ACTIVE, so
 // a disconnect stops it at the edge instead of letting it run to its own timeout and paint afterwards.
@@ -193,9 +194,8 @@ it("records a Windows short insert as an ungraded collector-error, never a grade
   }
 })
 
-// @failure A declaration silently coexists with a measurement, hiding that its route ruling is stale.
-// Preserve the measured evidence while refusing the contradictory declaration by name (CTO1dbd273f).
-it("names a ruled pointer declaration collision and retains the actual measurement", async () => {
+// @failure The missing-route fallback hides a real macOS pointer measurement.
+it("keeps measured macOS pointer support after retiring the missing-route declaration", async () => {
   const id = "input.kitty-click-events"
   const definition = ALL_PROBES.find((probe) => probe.id === id)!
   const original = { term: definition.term, termWrites: definition.termWrites }
@@ -217,9 +217,7 @@ it("names a ruled pointer declaration collision and retains the actual measureme
       expect.objectContaining({ featureId: id, outcome: "supported", assertionType: "input_bytes" }),
     )
     expect(batch.results.find((result) => result.featureId === id)?.status).toBe("supported")
-    expect(batch.ungradedDiagnostics[id]).toMatchObject({
-      message: expect.stringMatching(/declared.untestable.*collision/i),
-    })
+    expect(batch.ungradedDiagnostics[id]).toBeUndefined()
   } finally {
     definition.term = original.term
     definition.termWrites = original.termWrites
@@ -1658,6 +1656,28 @@ it("carries the owned collector's no-pane-read declaration into every history ro
   for (const row of rows) {
     expect(row.tests, row.featureId).toHaveLength(1)
     expect(row.tests?.[0], row.featureId).toMatchObject({ id: "declared-untestable", status: "untestable", reason })
+  }
+})
+
+it.each([
+  ["com.microsoft.VSCode", "1.147.0", "probe-todo"],
+  ["cursor", "3.32.4", "probe-todo"],
+  ["cursor", "3.32.3", "untestable"],
+] as const)("grades the missing OSC 720 observer for %s %s as %s", async (id, version, status) => {
+  verifiedBatchFixture()
+  const osc720 = "extensions.osc720-scroll-up"
+  const otherRows = ["scrollback.accumulate", "scrollback.total-lines", "erase.screen.scrollback"]
+  const reason = "no pane read on this app"
+  const batch = await runProbeBatch({
+    ids: [osc720, ...otherRows],
+    subject: { kind: "term", id, os: "macos", version },
+    ownedTerminal: { ...geometryOwner(measured(24, 80)), scrollbackUnavailable: reason },
+  })
+  expect(batch.results.find((row) => row.featureId === osc720)).toMatchObject({ status })
+  expect(JSON.parse(batch.rawReplies[osc720]!)).toMatchObject({ writes: [], queries: [], events: [] })
+  expect(batch.observations).toEqual([])
+  for (const featureId of otherRows) {
+    expect(batch.results.find((row) => row.featureId === featureId)).toMatchObject({ status: "untestable", reason })
   }
 })
 
@@ -3413,6 +3433,23 @@ it("keeps query-only and nongeometry callbacks runnable when owned size is unava
   expect(writes).toContain("\x1b[?7$p\x1b[c")
 })
 
+it("leaves ambiguous width open when the App run has no recorded locale", async () => {
+  verifiedBatchFixture()
+  for (const name of ["LC_ALL", "LC_CTYPE", "LANG"]) vi.stubEnv(name, undefined)
+  try {
+    const id = "unicode.east-asian-ambiguous"
+    const batch = await runProbeBatch({ ids: [id], ownedTerminal: geometryOwner(measured(24, 61)) })
+    expect(batch.results.find((result) => result.featureId === id)).toMatchObject({
+      status: "probe-todo",
+      reason: expect.stringContaining("locale"),
+    })
+    expect(batch.observations).toEqual([])
+    expect(JSON.parse(batch.rawReplies[id]!)).toMatchObject({ writes: [], queries: [], events: [] })
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
 // The width-helper trace must describe the actual output and retain every CPR reply, rather than an invented fixture.
 it("retains actual width-helper writes and all four CPR query outcomes", async () => {
   verifiedBatchFixture()
@@ -4051,7 +4088,7 @@ it("grades cursor.shape and cursor.reverse-wrap when each declares its measured-
   })
   expect(batch.ungradedDiagnostics).toEqual({})
   expect(batch.notTested.find((item) => item.featureId === "cursor.shape")).toMatchObject({
-    noObservable: "Focus needs owned key injection and stdin readback",
+    noObservable: "Focus needs owned key injection and stdin readback; no usable DECRQSS cursor-style reply",
   })
   expect(batch.observations.find((item) => item.featureId === "cursor.reverse-wrap")).toMatchObject({
     outcome: "supported",

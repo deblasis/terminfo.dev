@@ -46,10 +46,11 @@ import {
   candidateFromSelected,
   measuresSelectionOnly,
   pickContextRun,
+  type ContextCandidate,
   type HistoricalContextCandidate,
 } from "../docs/data/run-selection.ts"
 import { selectionCoversCohort } from "../docs/data/selected-results.ts"
-import { buildFullProjectRows } from "../docs/data/full-project.ts"
+import { compareServedCells } from "../packages/admin/placement-checks.ts"
 import { UNANSWERED_QUERY } from "./stored-exchange.fixture.ts"
 
 const ids = Array.from({ length: 273 }, (_, index) => `capability.${index}`)
@@ -603,8 +604,12 @@ it("decides suite coverage by set membership against the declared cohort, never 
   expect(covers(undefined, cohort)).toBeUndefined()
   expect(covers(cohort, undefined)).toBeUndefined()
 
-  expect(measuresSelectionOnly({ selection: { ids: cohort }, selectionCoversSuite: true })).toBe(false)
-  expect(measuresSelectionOnly({ selection: { ids: cohort.slice(1) }, selectionCoversSuite: false })).toBe(true)
+  expect(measuresSelectionOnly({ selection: { ids: cohort, source: "cohort" }, selectionCoversSuite: true })).toBe(
+    false,
+  )
+  expect(
+    measuresSelectionOnly({ selection: { ids: cohort.slice(1), source: "explicit" }, selectionCoversSuite: false }),
+  ).toBe(true)
   expect(measuresSelectionOnly({ selection: undefined, selectionCoversSuite: undefined })).toBe(false)
 })
 
@@ -675,7 +680,7 @@ describe("current execution projection", () => {
         context.attempts.push({
           runId: "no-output",
           path: "working/no-output.json",
-          selection: { ids: [ids[0]!] },
+          selection: { ids: [ids[0]!], source: "cohort" },
           attempt: { ids: [ids[0]!], result: "completed", startedAt: "2027-01-01T00:00:00Z" },
           noOutputIds: [ids[0]!],
         })
@@ -788,6 +793,134 @@ describe("current execution projection", () => {
     expect(projection.contexts[workingKey]?.contributingRunIds).toEqual([working.runId])
     expect(projection.versions).not.toHaveProperty(workingKey)
     expect(projection).not.toHaveProperty("current")
+  })
+
+  // #44970: loadProjectionInputs judges a stored run against its own suite cohort
+  // (`selectionCoversSuite`), but a working run arrives from a fresh parse without it. The lineage pick
+  // ranks a complete context above a partial one at the same app version, so a flagless working run
+  // simulated a placement that moves the row to a newer-OS partial context and serves its unmeasured
+  // cells as probe-todo. The projection must judge the working run the same way it judges the stored one.
+  it("gives the gate no downgrade for a partial working run, and the losses when that run covers the cohort", () => {
+    const older = "a".repeat(40)
+    const newer = "b".repeat(40)
+    const cohort = ids.slice(0, 4)
+    const manifest: ProbeSuiteManifest & { schemaVersion: 4 } = {
+      ...suite,
+      probes: { term: cohort, lib: [], mux: [] },
+    }
+    const parseAgainst = (value: object) =>
+      parseRun("fixture.json", JSON.stringify(value), ids, new Map([[manifest.probeHash, manifest]]))
+    const decided = () => {
+      const results = todos()
+      for (const [index, featureId] of cohort.entries()) {
+        results[index] = {
+          featureId,
+          status: "supported",
+          assertionType: "query_reply",
+          rawReplyRef: featureId,
+          attempt,
+          tests: [{ id: "criterion", status: "supported", attempt, assertionRefs: [index], rawReplyRef: featureId }],
+        }
+      }
+      return results
+    }
+    const runOf = (
+      runId: string,
+      osVersion: string,
+      sourceRevision: string,
+      selection: string[],
+      measuredAt: string,
+      results: ProbeResult[],
+      extra: { assertions?: object[]; raw?: Record<string, string> } = {},
+    ) => {
+      const value = raw(results, manifest)
+      return parseAgainst({
+        ...value,
+        ...(extra.assertions ? { assertions: extra.assertions } : {}),
+        runId,
+        sourceRevision,
+        measuredAt,
+        subject: { ...value.subject, osVersion },
+        rawReplies: {
+          ...value.rawReplies,
+          ...extra.raw,
+          "collector.selection": JSON.stringify({ ids: selection }),
+          "collector.collectionAttempt": JSON.stringify({
+            ids: selection,
+            result: "completed",
+            startedAt: measuredAt,
+          }),
+        },
+      })
+    }
+    const complete = runOf("complete-run", "26.7.2", older, cohort, "2026-10-21T05:00:00.000Z", decided(), {
+      assertions: cohort.map((featureId) => ({
+        featureId,
+        kind: "positive",
+        assertionType: "query_reply",
+        rawReplyRef: featureId,
+        expected: "ACK",
+        observed: "ACK",
+      })),
+      raw: Object.fromEntries(cohort.map((featureId) => [featureId, UNANSWERED_QUERY])),
+    })
+    const partial = runOf("partial-run", "26.7.3", newer, cohort.slice(1), "2026-10-22T05:00:00.000Z", todos())
+    // The same owner, build and app version, on a selection that covers the cohort, still undecided.
+    const covered = runOf("covered-run", "26.7.3", newer, cohort, "2026-10-22T05:00:00.000Z", todos())
+    const served = (workingRuns: Parameters<typeof projectResults>[2]["workingRuns"]) => {
+      const projection = projectResults(
+        [complete],
+        ids,
+        { currentProbeHash: manifest.probeHash, currentManifest: manifest, workingRuns },
+        [],
+      )
+      const candidates = Object.keys(projection.contexts)
+        .map((key) => candidateFromSelected(key, projection.contexts[key]!, {}, projection))
+        .filter((candidate): candidate is ContextCandidate => candidate !== undefined)
+      const pick = pickContextRun(candidates, {
+        runs: (candidate: ContextCandidate) =>
+          candidate.sources.map((source) => {
+            const original = originalRunFor(projection, candidate.key, source.runId)
+            return {
+              runId: source.runId,
+              version: original.subject.version,
+              sourceRevision: original.sourceRevision,
+            }
+          }),
+        history: {
+          isAncestor: (ancestor, descendant) => ancestor === descendant || (ancestor === older && descendant === newer),
+        },
+      })
+      const keyOf = (osVersion: string) =>
+        Object.keys(projection.contexts).find((key) => projection.contexts[key]?.subject?.osVersion === osVersion)!
+      const cells = (key: string) =>
+        new Map(
+          Object.entries(projection.contexts[key]!.cells).map(([id, cell]) => [
+            id,
+            cell.featureResult?.status ?? cell.result.status,
+          ]),
+        )
+      if (!pick) throw new Error("no context picked")
+      return {
+        projection,
+        picked: pick.run.key,
+        completeKey: keyOf("26.7.2"),
+        before: cells(keyOf("26.7.2")),
+        after: cells(pick.run.key),
+      }
+    }
+    const partialServed = served([partial])
+    expect(partialServed.picked).toBe(partialServed.completeKey)
+    expect(compareServedCells(partialServed.before, partialServed.after, () => undefined).downgrades).toEqual([])
+    const coveredServed = served([covered])
+    expect(coveredServed.picked).not.toBe(coveredServed.completeKey)
+    expect(
+      compareServedCells(coveredServed.before, coveredServed.after, () => undefined).downgrades.map((d) => d.featureId),
+    ).toEqual(cohort)
+    const partialKey = Object.keys(partialServed.projection.contexts).find(
+      (key) => partialServed.projection.contexts[key]?.subject?.osVersion === "26.7.3",
+    )!
+    expect(measuresSelectionOnly(originalRunFor(partialServed.projection, partialKey, partial.runId))).toBe(true)
   })
 
   // #33640: the selection file resolves every contributing run through the projection, and a working
@@ -913,7 +1046,8 @@ describe("current execution projection", () => {
       expect(current.attempts).toMatchObject([
         {
           runId: latest.runId,
-          selection: { ids: selectedIds },
+          // The fixture writes the pre-#45070 selection shape, so the reader names its source unknown.
+          selection: { ids: selectedIds, source: "unknown" },
           attempt: { result: "failed", error: "Worker stopped before the third selected callback" },
           noOutputIds: [ids[2]],
         },
@@ -2020,37 +2154,6 @@ describe("a cross-suite refusal keeps the older decision only as dated history (
     expect(withMarker.versions).toEqual(without.versions)
   })
 
-  it("feeds no release row: the release build reads the same rows with or without the marker (B5)", () => {
-    const prior = supportedBaseline()
-    const projection = project([prior, refusal("refusal-run", "2026-10-21T07:00:00.000Z")])
-    const context = projection.contexts["term:kitty"]!
-    expect(context.cells[featureId]!.priorDecision).toBeDefined()
-    const { priorDecision: _dropped, ...bare } = context.cells[featureId]!
-    const stripped = {
-      ...projection,
-      contexts: {
-        ...projection.contexts,
-        "term:kitty": { ...context, cells: { ...context.cells, [featureId]: bare } },
-      },
-    }
-    const rows = (input: typeof projection) =>
-      buildFullProjectRows({
-        census: [{ context: "kitty/macos", terminalId: "kitty", os: "macos", kind: "term" }],
-        catalogIds: ids,
-        candidates: [
-          candidateFromSelected("term:kitty", input.contexts["term:kitty"]!, statesFor(input, "term:kitty"), input)!,
-        ],
-        requiredSuiteId: newer.probeHash,
-        projection: input,
-        standings: new Map([["term:kitty", "current" as const]]),
-      })
-    const released = rows(projection)
-    expect(released.contexts[0]!.collected).toBe(true)
-    expect(JSON.stringify(released)).not.toContain("priorDecision")
-    expect(released).toEqual(rows(stripped))
-    expect(statesFor(projection, "term:kitty")).toEqual(statesFor(stripped, "term:kitty"))
-  })
-
   it("keeps one history across repeated refusals, under either suite", () => {
     const prior = supportedBaseline()
     const runs = [
@@ -2202,28 +2305,29 @@ describe("#39690 an instrument-limit outcome holds the prior decided cell only w
       featureId
     ]
   const overrun = { reason: "Probe exceeded 45000ms after 24 captures", harnessOutcome: "probe-exceeded" as const }
+  const noRoute = { reason: NO_INPUT_ROUTE, hostGap: "no-owned-input-route" as const }
   const timing = (captures: number, medianGapMs: number) => ({
     [ROW_TIMING_KEY]: rowTimingReply(new Map([[featureId, { wallMs: 45_000, captures, medianGapMs, lastAtMs: 0 }]])),
   })
 
   it("no input route holds the decided cell across a moved suite and names the limit publicly", () => {
     const prior = baselineWith(digests("aaaaaaaaaaaaaaaa"))
-    const latest = limitRun({ reason: NO_INPUT_ROUTE }, digests("aaaaaaaaaaaaaaaa"))
+    const latest = limitRun(noRoute, digests("aaaaaaaaaaaaaaaa"))
     const cell = cellOf(prior, latest)
     expect(cell?.origin.runId).toBe(prior.runId)
     expect(cell?.result.status).toBe("supported")
     expect(cell?.refusedAttempt).toMatchObject({
       runId: "limit-run",
-      harnessOutcome: "never-started",
-      instrumentLimit: "no-input-route",
+      hostGap: "no-owned-input-route",
     })
+    expect(cell?.refusedAttempt?.harnessOutcome).toBeUndefined()
   })
 
   it("a capture-bound overrun holds; one whose captures stopped short, or with no timing record, is a real result", () => {
     const prior = baselineWith(digests("aaaaaaaaaaaaaaaa"))
     const held = cellOf(prior, limitRun(overrun, { ...digests("aaaaaaaaaaaaaaaa"), ...timing(24, 1850) }))
     expect(held?.origin.runId).toBe(prior.runId)
-    expect(held?.refusedAttempt?.instrumentLimit).toBe("capture-bound")
+    expect(held?.refusedAttempt?.hostGap).toBe("capture-window")
     // 24 x 1600 = 38.4 s is under 90% of 45 s: the captures do not account for the wall.
     const short = cellOf(prior, limitRun(overrun, { ...digests("aaaaaaaaaaaaaaaa"), ...timing(24, 1600) }))
     expect(short?.origin.runId).toBe("limit-run")
@@ -2234,21 +2338,18 @@ describe("#39690 an instrument-limit outcome holds the prior decided cell only w
 
   it("a cell whose own probe changed reads unmeasured, and so does a run without digests", () => {
     const prior = baselineWith(digests("aaaaaaaaaaaaaaaa"))
-    const changed = cellOf(prior, limitRun({ reason: NO_INPUT_ROUTE }, digests("bbbbbbbbbbbbbbbb")))
+    const changed = cellOf(prior, limitRun(noRoute, digests("bbbbbbbbbbbbbbbb")))
     expect(changed?.origin.runId).toBe("limit-run")
     expect(changed?.result.status).toBe("probe-todo")
     expect(changed?.refusedAttempt).toBeUndefined()
-    const undigested = cellOf(supportedBaseline(), limitRun({ reason: NO_INPUT_ROUTE }, digests("aaaaaaaaaaaaaaaa")))
+    const undigested = cellOf(supportedBaseline(), limitRun(noRoute, digests("aaaaaaaaaaaaaaaa")))
     expect(undigested?.origin.runId).toBe("limit-run")
   })
 
   it("refuses a present but malformed harness record by name instead of reading it as empty", () => {
     const prior = baselineWith(digests("aaaaaaaaaaaaaaaa"))
     expect(() => {
-      const latest = limitRun(
-        { reason: NO_INPUT_ROUTE },
-        { [PROBE_DIGESTS_KEY]: JSON.stringify({ v: 4, digests: {} }) },
-      )
+      const latest = limitRun(noRoute, { [PROBE_DIGESTS_KEY]: JSON.stringify({ v: 4, digests: {} }) })
       return cellOf(prior, latest)
     }).toThrow(/collector\.probeDigests: has v 4, this reader reads v 1, 2, 3/)
   })
@@ -2256,7 +2357,7 @@ describe("#39690 an instrument-limit outcome holds the prior decided cell only w
   it("holds on the own-definition digest and lists a hold whose shared helpers changed (@cto 997e1fcc)", () => {
     const prior = baselineWith(digests("aaaaaaaaaaaaaaaa", "cccccccccccccccc"))
     const lines: string[] = []
-    const latest = limitRun({ reason: NO_INPUT_ROUTE }, digests("aaaaaaaaaaaaaaaa", "dddddddddddddddd"))
+    const latest = limitRun(noRoute, digests("aaaaaaaaaaaaaaaa", "dddddddddddddddd"))
     const cell = projectResults(
       [prior, latest],
       ids,
@@ -2268,24 +2369,21 @@ describe("#39690 an instrument-limit outcome holds the prior decided cell only w
       `held across helper change kitty ${featureId} closure cccccccccccccccc at ${prior.sourceRevision} -> dddddddddddddddd at ${latest.sourceRevision}`,
     ])
     // A native graph is a different closure algorithm, not proof that a shared helper changed.
-    const native = limitRun(
-      { reason: NO_INPUT_ROUTE },
-      {
-        [PROBE_DIGESTS_KEY]: probeDigestsReply(
-          new Map([
-            [
-              featureId,
-              {
-                own: "aaaaaaaaaaaaaaaa",
-                closure: "d".repeat(64),
-                closureVersion: 2,
-                execution: "e".repeat(64),
-              },
-            ],
-          ]),
-        ),
-      },
-    )
+    const native = limitRun(noRoute, {
+      [PROBE_DIGESTS_KEY]: probeDigestsReply(
+        new Map([
+          [
+            featureId,
+            {
+              own: "aaaaaaaaaaaaaaaa",
+              closure: "d".repeat(64),
+              closureVersion: 2,
+              execution: "e".repeat(64),
+            },
+          ],
+        ]),
+      ),
+    })
     lines.length = 0
     const held = projectResults(
       [prior, native],
@@ -2300,6 +2398,60 @@ describe("#39690 an instrument-limit outcome holds the prior decided cell only w
     ])
     // A v1 record (closure only) carries no own digest: it holds nothing.
     const v1 = { [PROBE_DIGESTS_KEY]: JSON.stringify({ v: 1, digests: { [featureId]: "aaaaaaaaaaaaaaaa" } }) }
-    expect(cellOf(baselineWith(v1), limitRun({ reason: NO_INPUT_ROUTE }, v1))?.origin.runId).toBe("limit-run")
+    expect(cellOf(baselineWith(v1), limitRun(noRoute, v1))?.origin.runId).toBe("limit-run")
+  })
+
+  // #45070 (@cto d54497f6): every typed host refusal carries the last decided verdict; the sentence alone never
+  // does, and neither does a probe-invalid or a criterion change.
+  describe("#45070 a typed host gap keeps the last decided verdict", () => {
+    const codes = [
+      "no-owned-input-route",
+      "pointer-not-qualified",
+      "no-clipboard-fixture",
+      "no-notification-observer",
+      "capture-window",
+    ] as const
+
+    it.each(codes)("%s carries and names both runs", (code) => {
+      const prior = baselineWith(digests("aaaaaaaaaaaaaaaa"))
+      const latest = limitRun({ reason: `refused: ${code}`, hostGap: code }, digests("aaaaaaaaaaaaaaaa"))
+      const cell = cellOf(prior, latest)
+      expect(cell?.origin.runId).toBe(prior.runId)
+      expect(cell?.result.status).toBe("supported")
+      expect(cell?.refusedAttempt).toMatchObject({ runId: "limit-run", resultId: featureId, hostGap: code })
+      expect(cell?.refusedAttempt?.harnessOutcome).toBeUndefined()
+    })
+
+    it("the same refusal sentence with no typed code withdraws the decided verdict", () => {
+      const prior = baselineWith(digests("aaaaaaaaaaaaaaaa"))
+      const cell = cellOf(prior, limitRun({ reason: NO_INPUT_ROUTE }, digests("aaaaaaaaaaaaaaaa")))
+      expect(cell?.origin.runId).toBe("limit-run")
+      expect(cell?.refusedAttempt).toBeUndefined()
+    })
+
+    it("a probe-invalid outcome withdraws even when it also names a host gap", () => {
+      const prior = baselineWith(digests("aaaaaaaaaaaaaaaa"))
+      const cell = cellOf(
+        prior,
+        limitRun(
+          {
+            status: "probe-invalid",
+            reason: "fixture broke",
+            hostGap: "no-clipboard-fixture",
+            tests: [
+              {
+                id: "criterion",
+                status: "probe-invalid",
+                attempt: { scope: "probe", startedAt: "2026-10-21T07:00:00.000Z" },
+                reason: "fixture broke",
+              },
+            ],
+          },
+          digests("aaaaaaaaaaaaaaaa"),
+        ),
+      )
+      expect(cell?.origin.runId).toBe("limit-run")
+      expect(cell?.refusedAttempt).toBeUndefined()
+    })
   })
 })

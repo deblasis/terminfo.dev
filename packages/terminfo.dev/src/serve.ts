@@ -137,6 +137,7 @@ import {
   COLLECTOR_RUNTIME_KEY,
   collectorRuntimeReply,
   parseJsonStrict,
+  parseNonDefaultSetting,
   parseOuterApp,
   parseRunProvenance,
   parseSubject,
@@ -783,6 +784,38 @@ export function requestFailurePrefix(captureRunId: string | undefined, draftRese
     : `Probe daemon request failed for run ${captureRunId}, before its draft was reserved:`
 }
 
+/**
+ * #45040: a wall that cuts a collection off must keep what it measured. The draft checkpoint carries the
+ * measured identity from the moment it is known, so the client's flush can finalize the checkpoint as an
+ * incomplete run instead of discarding every finished row. The captured run overwrites this with the
+ * version the batch's own replies name once collection completes.
+ */
+export function checkpointMeasuredIdentity(
+  draft: {
+    subject?: ProbeSubject
+    identity?: RunDraft["identity"]
+    measuredAt?: string
+    origin?: RunDraft["origin"]
+  },
+  subject: Pick<ProbeSubject, "kind" | "id" | "version"> & Partial<ProbeSubject>,
+  measuredAt: string,
+): void {
+  // Schema-4 parse requires every nullable subject key present. A partial subject here would make the
+  // retained run unplaceable, which is the one thing this checkpoint exists to prevent.
+  draft.subject = {
+    ...subject,
+    os: subject.os ?? null,
+    osVersion: subject.osVersion ?? null,
+    outerTerminal: subject.outerTerminal ?? null,
+    mux: subject.mux ?? null,
+    config: subject.config ?? null,
+    permissions: subject.permissions ?? null,
+  }
+  draft.identity = "unverified"
+  draft.measuredAt = measuredAt
+  draft.origin = { kind: "collector" }
+}
+
 export function collectProbeRun(
   options?: Omit<ProbeCollectionOptions, "ids"> & { ids?: undefined },
 ): Promise<CapturedRunDraft>
@@ -807,7 +840,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
     },
   })
   let selectedIds = [...(options.ids ?? manifest.probes.term)]
-  recordCollectorSelection(draft, selectedIds)
+  recordCollectorSelection(draft, selectedIds, options.ids === undefined ? undefined : [...manifest.probes.term])
   draft.rawReplies[COLLECTOR_RUNTIME_KEY] = collectorRuntimeReply()
   const draftPath = probeDraftPath(captureRunId)
   mkdirSync(dirname(draftPath), { recursive: true, mode: 0o700 })
@@ -2155,6 +2188,15 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
           ? ["iterm2: EnableAPIServer true"]
           : undefined
       if (observers) draft.observers = observers
+      // #44175 (@cto bad6bc50): the launcher (admin prepare, Linux container, macOS CI) hands over the setting it
+      // turned on and the exact launch text; a malformed hand-off fails here, never as a plain unqualified row.
+      const nonDefaultSetting = process.env.TERMINFO_NON_DEFAULT_SETTING
+      if (nonDefaultSetting !== undefined) {
+        draft.nonDefaultSetting = parseNonDefaultSetting(
+          parseJsonStrict("TERMINFO_NON_DEFAULT_SETTING", nonDefaultSetting),
+          "TERMINFO_NON_DEFAULT_SETTING",
+        )
+      }
       if (kind === "process" && !muxSubject) {
         if (!ownedTerminal) throw new Error("Darwin outer collector has no verified owner")
         const ownership = parseJsonStrict("Darwin outer collector ownership", ownedTerminal.summary)
@@ -2210,6 +2252,19 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         startedAt: collectionStartedAt,
         ids: selectedIds,
       })
+      // #45040: from here a wall that cuts the run off keeps what it measured, because the checkpoint
+      // already carries the measured identity the finalizer needs (the client fills the app's version).
+      checkpointMeasuredIdentity(
+        draft,
+        muxSubject ?? {
+          kind: "term",
+          id: measuredTerminal.name,
+          version: process.env.TERMINFO_TARGET_VERSION || "unknown",
+          os: terminal.os,
+          osVersion: terminal.osVersion,
+        },
+        collectionStartedAt,
+      )
       checkpoint()
       batch = await withRawMode(
         () =>

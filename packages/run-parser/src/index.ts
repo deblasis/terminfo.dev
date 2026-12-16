@@ -6,12 +6,15 @@ import {
   HARNESS_INCOMPLETE_TEST,
   UNTESTABLE_ONLY_REVIEW_BRANCHES,
   isDeclaredUntestable,
+  isEditorOsc720ObserverGap,
+  RECOGNIZED_NOT_TESTED_PREFIX,
   SOURCE_ONLY_NEGATIVE_REVIEW_BRANCHES,
   HOST_INPUT_NAMES,
   type HostRecipeExpectation,
   type HostRecipeName,
   PROBE_STATUSES,
   isHarnessOutcome,
+  isHostGap,
   parseSourceAnswerKey,
   initializeRunDraft,
   recordCollectorSelection,
@@ -92,11 +95,12 @@ export {
 } from "./harness-records.ts"
 // The catalogue loader validates a row's declared silence rule against the recorder's own rule list (#33165).
 export { SILENCE_RULES, KNOWN_OBSERVERS, type SilenceDeclaration, type KnownObserver } from "@terminfo/probe-defs"
-import { KNOWN_OBSERVERS } from "@terminfo/probe-defs"
+import { KNOWN_OBSERVERS, launchEvidenceApplies, type RunNonDefaultSetting } from "@terminfo/probe-defs"
 import {
   ALACRITTY_VERSION_PATTERN,
   MINTTY_VERSION_PATTERN,
   PLACEHOLDER,
+  isRetainedPath,
   parseAppLaunchReceipt,
   parseDerivedSourceTree,
 } from "./app-launch.ts"
@@ -110,6 +114,8 @@ interface LoadedRunFields {
   subject: ProbeSubject
   /** Observer-only switches this run turned on (#37780, @cto e81def55); outside subject identity. */
   observers?: string[]
+  /** A setting the launch turned on that the app ships off or behind a prompt (#44175, @cto bad6bc50). */
+  nonDefaultSetting?: RunNonDefaultSetting
   identity: Run["identity"]
   runtimeIdentity?: HeadlessRuntimeIdentity
   provenance?: RunProvenance
@@ -166,6 +172,34 @@ const nonempty = (value: unknown): value is string => typeof value === "string" 
 const screenshotDigest = (value: unknown): value is string =>
   typeof value === "string" && /^sha256:[0-9a-f]{64}$/.test(value)
 const date = (value: unknown): value is string => nonempty(value) && !Number.isNaN(Date.parse(value))
+/** #44175 (@cto bad6bc50): the setting, its exact feature ids, and the launch text that shows it applied. */
+export function parseNonDefaultSetting(raw: unknown, path: string): RunNonDefaultSetting {
+  const where = "nonDefaultSetting"
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail(path, `${where} must be an object`)
+  const value = raw as Record<string, unknown>
+  rejectUnknownFields(value, ["setting", "value", "default", "features", "launchEvidence"], path, where)
+  if (!nonempty(value.setting)) fail(path, `${where}.setting must be a non-empty string`)
+  if (!nonempty(value.value)) fail(path, `${where}.value must be a non-empty string`)
+  if (value.default !== "off" && value.default !== "asks-first")
+    fail(path, `${where}.default must be "off" or "asks-first"`)
+  if (!Array.isArray(value.features) || value.features.length === 0 || !value.features.every(nonempty)) {
+    fail(path, `${where}.features must be a non-empty list of feature ids`)
+  }
+  for (const id of value.features) {
+    if (id.includes("*")) fail(path, `${where}.features entry ${JSON.stringify(id)} is a glob; name each feature id`)
+  }
+  if (new Set(value.features).size !== value.features.length) fail(path, `${where}.features cannot contain duplicates`)
+  if (!nonempty(value.launchEvidence)) fail(path, `${where}.launchEvidence must be the config text or launch argv`)
+  const setting = { setting: value.setting, value: value.value, default: value.default }
+  if (!launchEvidenceApplies(setting, value.launchEvidence)) {
+    fail(
+      path,
+      `${where}.launchEvidence does not apply ${value.setting} = ${value.value}: ${JSON.stringify(value.launchEvidence)}`,
+    )
+  }
+  return { ...setting, features: [...value.features], launchEvidence: value.launchEvidence }
+}
+
 function fail(path: string, message: string): never {
   throw new Error(`${path}: ${message}`)
 }
@@ -1017,7 +1051,11 @@ function parseRunProvenanceForSchema(
     return parsed
   }
   const executablePath = asString(value.executable.path, path, "provenance.executable.path")
-  if (!executablePath.startsWith("/")) fail(path, "provenance.executable.path must be absolute")
+  // Absolute, or the home-relative/estate-relative form finalizeCollectedDraft writes once a person's home
+  // or the estate root is relativized (#44970). A climbing path is still refused.
+  if (!isRetainedPath(executablePath)) {
+    fail(path, "provenance.executable.path must be absolute or home-relative")
+  }
   const version = asString(value.executable.version, path, "provenance.executable.version")
   const versionTokens = measuredVersionTokens(version)
   if (versionTokens.length !== 1 || versionTokens[0] !== subject.version) {
@@ -1203,6 +1241,146 @@ function retiredSourceAnswer(result: ProbeResult): ProbeResult {
   }
 }
 
+/** The branch a stored recognized-but-not-tested row carries once read as Probe to-do; the site build counts it. */
+export const RECOGNIZED_NOT_TESTED_STORED_BRANCH = "recognized-not-tested-stored"
+
+function reopenStoredDeclaration(result: ProbeResult, criterionBranch: string): ProbeResult {
+  return {
+    ...result,
+    status: "probe-todo",
+    criterionBranch,
+    tests: result.tests.map((test) =>
+      test.status === "untestable" ? { ...test, id: "criterion", status: "probe-todo" } : test,
+    ),
+  }
+}
+
+/**
+ * #44175 (@cpo/term 895a76bf, @cto 63037797): a stored declared Untestable whose reason starts with
+ * RECOGNIZED_NOT_TESTED_PREFIX was graded by the retired rule A (56269cef). The terminal said it knows the mode and
+ * our test never checked the effect, which is our gap: it reads Probe to-do with its reason kept, and the stored run
+ * stays byte-unchanged. Nothing else qualifies: an Untestable naming why no permitted way exists keeps its grade.
+ * REMOVE this rule in the slice where the last stored run with that reason is re-measured; until then the site build
+ * fails loud when it moves no row (assertRecognizedNotTestedRuleLive in docs/data/selected-results.ts).
+ */
+export function readStoredRecognizedNotTested(result: ProbeResult): ProbeResult | undefined {
+  // Only a well-formed declared Untestable moves; a malformed one still fails the reader below.
+  if (result.status !== "untestable" || !isDeclaredUntestable(result)) return undefined
+  if (!result.reason?.startsWith(RECOGNIZED_NOT_TESTED_PREFIX)) return undefined
+  return reopenStoredDeclaration(result, RECOGNIZED_NOT_TESTED_STORED_BRANCH)
+}
+
+/** Historical App and mux declarations for probes missing an observation or its context (#44175). */
+function readStoredAppObserverGap(
+  result: ProbeResult,
+  subject: Pick<ProbeSubject, "kind" | "id" | "os" | "version">,
+): ProbeResult {
+  if (result.status !== "untestable" || !isDeclaredUntestable(result)) return result
+  if (isEditorOsc720ObserverGap(result.featureId, result.reason, subject)) {
+    return reopenStoredDeclaration(result, "editor-osc720-observer-stored")
+  }
+  if (
+    result.featureId === "text.wide.emoji-flags" &&
+    result.reason ===
+      "Flag drawing needs a screenshot route: a cursor advance of two cannot tell one flag from two narrow letters"
+  ) {
+    return reopenStoredDeclaration(result, "flag-observer-stored")
+  }
+  if (
+    subject.kind === "term" &&
+    subject.os === "windows" &&
+    result.featureId === "unicode.east-asian-ambiguous" &&
+    result.reason === "The run does not name its locale, so the width a program expects is unknown"
+  ) {
+    return reopenStoredDeclaration(result, "windows-width-locale-stored")
+  }
+  if (
+    subject.kind === "term" &&
+    subject.os === "macos" &&
+    (result.reason === "real-surface input injection (XTEST/CGEvent)" ||
+      result.reason === "no permitted pointer route: owned-host rule and hosted no-input rule")
+  ) {
+    return reopenStoredDeclaration(result, "macos-input-route-stored")
+  }
+  return result
+}
+
+const STORED_BARE_OSC720_SUBJECTS = new Set([
+  "term/ghostty/1.4.0",
+  "term/kitty/0.51.1",
+  "term/wezterm/0-unstable-2026-11-20",
+  "mux/herdr/0.9.5",
+  "mux/tmux/3.8",
+  "mux/zellij/0.46.0",
+])
+
+/** Retain the measured trace and reopen the result until the counted command is measured (#44175). */
+function readStoredBareOsc720Negative(
+  result: ProbeResult,
+  subject: ProbeSubject,
+  rawReplies: Record<string, string>,
+  path: string,
+): ProbeResult {
+  if (
+    result.featureId !== "extensions.osc720-scroll-up" ||
+    result.status !== "unsupported" ||
+    subject.os !== "linux" ||
+    !STORED_BARE_OSC720_SUBJECTS.has(`${subject.kind}/${subject.id}/${subject.version}`)
+  ) {
+    return result
+  }
+  const raw = result.rawReplyRef ? rawReplies[result.rawReplyRef] : undefined
+  if (raw === undefined || !/^[\t\n\r ]*\{/.test(raw)) return result
+  const trace = parseJsonStrict(`${path}: ${result.featureId}`, raw)
+  if (
+    !object(trace) ||
+    !Array.isArray(trace.writes) ||
+    !trace.writes.includes("\x1b]720\x07") ||
+    trace.writes.some((write) => typeof write === "string" && write.startsWith("\x1b]720;"))
+  ) {
+    return result
+  }
+  return {
+    ...result,
+    status: "probe-todo",
+    criterionBranch: "osc720-bare-sequence-stored",
+    tests: result.tests.map((test) =>
+      test.status === "unsupported" ? { ...test, status: "probe-todo", assertionRefs: [] } : test,
+    ),
+  }
+}
+
+/** A refusal of the obsolete payload cannot decide a conformant OSC 3008 start (#44175). */
+function readStoredMalformedOsc3008Negative(
+  result: ProbeResult,
+  rawReplies: Record<string, string>,
+  path: string,
+): ProbeResult {
+  if (result.featureId !== "extensions.osc3008-context" || result.status !== "unsupported") return result
+  const raw = result.rawReplyRef ? rawReplies[result.rawReplyRef] : undefined
+  if (raw === undefined || !/^[\t\n\r ]*\{/.test(raw)) return result
+  const trace = parseJsonStrict(`${path}: ${result.featureId}`, raw)
+  if (!object(trace)) return result
+  const writes: unknown[] = Array.isArray(trace.writes) ? [...trace.writes] : []
+  const body = object(trace.evidence) ? trace.evidence.body : undefined
+  if (typeof body === "string" && /^[\t\n\r ]*\{/.test(body)) {
+    const libraryTrace = parseJsonStrict(`${path}: ${result.featureId} library report`, body)
+    if (object(libraryTrace)) writes.push(libraryTrace.fed)
+  }
+  const sequences = writes.filter((write): write is string => typeof write === "string").join("")
+  const malformed = "\x1b]3008;type=test\x07"
+  const conformantStart = /\x1b\]3008;start=[^;\x00-\x1f\x7f]{1,64}(?:;[^\x00-\x1f\x7f]*)?\x1b\\/
+  if (!sequences.includes(malformed) || conformantStart.test(sequences)) return result
+  return {
+    ...result,
+    status: "probe-todo",
+    criterionBranch: "osc3008-malformed-sequence-stored",
+    tests: result.tests.map((test) =>
+      test.status === "unsupported" ? { ...test, status: "probe-todo", assertionRefs: [] } : test,
+    ),
+  }
+}
+
 /** Decode historical wire words without rewriting the retained run document. */
 export function storedProbeStatus(value: unknown): unknown {
   return value === "test-todo" ? "probe-todo" : value === "test-failure" ? "probe-invalid" : value
@@ -1259,6 +1437,7 @@ export function parseProbeResults(
         "host",
         "assertionType",
         "harnessOutcome",
+        "hostGap",
       ],
       path,
       `${featureId} result`,
@@ -1268,6 +1447,9 @@ export function parseProbeResults(
     }
     if (item.harnessOutcome !== undefined && !isHarnessOutcome(item.harnessOutcome)) {
       fail(path, `invalid harness outcome for ${featureId}`)
+    }
+    if (item.hostGap !== undefined && !isHostGap(item.hostGap)) {
+      fail(path, `invalid host gap for ${featureId}`)
     }
     if (!Array.isArray(item.tests)) fail(path, `${featureId} requires its explicit test set`)
     const testIds = new Set<string>()
@@ -1387,6 +1569,8 @@ export function parseProbeResults(
     if (sourceRefs.length > 0 || SOURCE_ONLY_NEGATIVE_REVIEW_BRANCHES.has(result.criterionBranch ?? "")) {
       return retiredSourceAnswer(result)
     }
+    const recognized = readStoredRecognizedNotTested(result)
+    if (recognized) return recognized
     const semanticSource =
       result.criterionBranch === SEMANTIC_PROMPT_SOURCE_REVIEW && (status === "supported" || status === "unsupported")
     // The one admitted Untestable is the operator's Nov 4 16:55 declaration, written in the probe (@cto ruling 2026-11-04).
@@ -1649,6 +1833,7 @@ export function parseRun(
         "intendedSubject",
         "subject",
         "observers",
+        "nonDefaultSetting",
         "identity",
         "runtimeIdentity",
         "provenance",
@@ -1685,6 +1870,8 @@ export function parseRun(
     }
     observers = [...raw.observers]
   }
+  const nonDefaultSetting =
+    raw.nonDefaultSetting === undefined ? undefined : parseNonDefaultSetting(raw.nonDefaultSetting, path)
   const runtimeIdentity = parseRuntimeIdentity(raw.runtimeIdentity, subject, path, schemaVersion)
   const runId = asString(raw.runId, path, "runId")
   if (schemaVersion === 4) {
@@ -1819,13 +2006,18 @@ export function parseRun(
     fail(path, `unknown suite ${probeHash}; missing trusted manifest`)
   }
   const expected = new Set(manifest.catalogIds)
+  for (const featureId of nonDefaultSetting?.features ?? []) {
+    if (!expected.has(featureId)) {
+      fail(path, `nonDefaultSetting.features names ${featureId}, which is not in suite ${probeHash}`)
+    }
+  }
   for (const assertion of assertions) {
     if (!expected.has(assertion.featureId)) {
       fail(path, `assertion ${assertion.featureId} is outside suite ${probeHash} for ${subject.kind}`)
     }
   }
   if (!date(raw.measuredAt)) fail(path, "invalid measuredAt")
-  const results = parseProbeResults(
+  const parsedResults = parseProbeResults(
     raw.results,
     path,
     expected,
@@ -1834,6 +2026,8 @@ export function parseRun(
     raw.screenshotRefs as string[],
     textSnapshotRefs,
   )
+  const results =
+    subject.kind === "lib" ? parsedResults : parsedResults.map((result) => readStoredAppObserverGap(result, subject))
   if (schemaVersion === 4) validateAssertionWitnesses(assertions, results, path, String(raw.runId))
   // Version-2 collectors freeze qualification tests before seal. Validate their declared observer
   // context here, without recomputing a support result or changing historical single-recipe reads.
@@ -1873,7 +2067,11 @@ export function parseRun(
     sha256,
     schemaVersion: raw.schemaVersion,
     source: parseCurrentSource(raw.source, path),
-    results,
+    results: results.map((result) => {
+      const replies = raw.rawReplies as Record<string, string>
+      const current = readStoredBareOsc720Negative(result, subject, replies, path)
+      return readStoredMalformedOsc3008Negative(current, replies, path)
+    }),
     catalogIds: [...expected],
     ...(manifest.catalogEntrySha256 && { catalogEntrySha256: manifest.catalogEntrySha256 }),
     ...(manifest.probeExecution && { probeExecution: manifest.probeExecution }),
@@ -1881,6 +2079,7 @@ export function parseRun(
     runId,
     subject: subject,
     ...(observers && { observers }),
+    ...(nonDefaultSetting && { nonDefaultSetting }),
     identity: traceFacts.identity,
     ...(runtimeIdentity && { runtimeIdentity }),
     ...(provenance && { provenance }),
@@ -1972,6 +2171,7 @@ export function decodeCollectorDraft(
       }
       const selection = readCollectorSelection(records)
       if (!selection) return refuse("collector.selection.ids")
+      if (selection.source === "unknown") refuse("collector.selectionSource")
       if (selection.ids.length || attempt.ids.length) refuse("collector.selection.ids")
       if (attempt.startedAt !== undefined) refuse("collector.collectionAttempt.startedAt")
       if (manifest.schemaVersion !== 4) refuse("schemaVersion")
@@ -1992,6 +2192,8 @@ export function decodeCollectorDraft(
         if (
           ![
             "collector.selection",
+            "collector.selectionSource",
+            "collector.cohortMissingIds",
             "collector.collectionAttempt",
             "collector.httpResponseSha256",
             PROBE_DIGESTS_KEY,
@@ -2021,7 +2223,7 @@ export function decodeCollectorDraft(
       }
       let difference = initializedDraftDifference(decoded, { ...initialized, rawReplies: records })
       if (difference) {
-        recordCollectorSelection(initialized, selection.ids)
+        recordCollectorSelection(initialized, selection)
         difference = initializedDraftDifference(decoded, { ...initialized, rawReplies: records })
       }
       if (difference) refuse(difference)
@@ -2031,6 +2233,12 @@ export function decodeCollectorDraft(
         raw,
         sha256: createHash("sha256").update(raw).digest("hex"),
       }
+    }
+    // #45070: a current draft that schedules probes must say whether that schedule is the suite's cohort
+    // or an explicit list. A stored run from before the field existed is not decoded here; it reads
+    // "unknown" through readCollectorSelection, never an inferred cohort.
+    if (readCollectorSelection(records)?.source === "unknown") {
+      fail(path, "selection recorded without collector.selectionSource")
     }
   }
   const measured = parseRun(path, raw, manifest.catalogIds ?? [], new Map([[manifest.probeHash, manifest]]))

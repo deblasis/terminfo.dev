@@ -655,7 +655,32 @@ function isTimeout(error: unknown): boolean {
  * re-attach wall expires, refuse by name with the pid, the stage and the exact manual fetch, never an
  * informational note beside a success.
  */
-function awaitOutlivedProbe(options: Parsed, where: { pidFile: string; stage: string; remoteOutput: string }): string {
+/**
+ * #45040: the run JSON a failed probe kept for itself, if any. One top-level file is the writer's own
+ * name for a retained run; anything else (none, or an unexpected count) is not collectable as one.
+ * A listing that cannot run is named and treated as none, so the probe's own error stays the answer.
+ */
+function retainedRunCount(options: Parsed, remoteOutput: string): number {
+  let listed: string
+  try {
+    listed = sshRun(
+      options,
+      "probe output listing",
+      "rsync incomplete",
+      // #45070: probe-argv.json is the launcher's own record, never the probe's run.
+      `cd ${shq(remoteOutput)} && find . -maxdepth 1 -type f -name '*.json' ! -name 'probe-argv.json' -print | wc -l`,
+    ).stdout.trim()
+  } catch (error) {
+    console.error(`owned-app probe output listing failed: ${error instanceof Error ? error.message : String(error)}`)
+    return 0
+  }
+  return /^\d+$/u.test(listed) ? Number(listed) : 0
+}
+
+function awaitOutlivedProbe(
+  options: Parsed,
+  where: { pidFile: string; stage: string; remoteOutput: string },
+): { pid: string; exitStatus: number | undefined } {
   const userAndHost = options.transport.slice(4)
   const fetch = `rsync -az ${userAndHost}:${where.remoteOutput}/ <local-output>/transport/ ; ssh ${userAndHost} -- cat ${where.remoteOutput}/transport-receipt.json`
   const pid = sshRun(
@@ -685,7 +710,16 @@ function awaitOutlivedProbe(options: Parsed, where: { pidFile: string; stage: st
       `remote probe pid ${pid} was still running after ${minutesOf(options.reattachTimeoutMs)} min of re-attach; the stage ${where.stage} is kept. Fetch its record by hand: ${fetch}`,
     )
   }
-  return pid
+  // #45040: the launcher writes the probe's own exit status beside its pid, so a re-attached probe
+  // that was cut off is not collected as a success. An absent file stays absent and is named by the caller.
+  const exit = sshRun(
+    options,
+    "probe exit status",
+    "probe exit status unreadable",
+    `cat ${shq(`${where.pidFile}.exit`)} 2>/dev/null || true`,
+  ).stdout.trim()
+  const exitStatus = /^\d+$/u.test(exit) ? Number(exit) : undefined
+  return { pid, exitStatus }
 }
 
 function sshRun(
@@ -1197,8 +1231,62 @@ function rsync(
   return parseRsyncStats(logged, label, direction, diagnostics)
 }
 
+/** The lock-backed install every staged node_modules tree must match. */
+const INSTALL_COMMAND = "bun install --frozen-lockfile"
+
+interface MatchedInstall {
+  readonly command: string
+  readonly lockSha256Prefix: string
+  readonly changed: boolean
+  readonly durationMs: number
+}
+
+/**
+ * #44981 (@cto f51620e8): the transport copies a worktree's ignored install trees to the host as
+ * they are, so a worktree whose node_modules predates a dependency bump measures a closure its own
+ * commit does not declare. The one symptom was every probe digest disagreeing with the tree's suite
+ * manifest, after a completed run. The cure is to remove the cause, not to guard it: a frozen
+ * install puts a resolved-version mismatch right (measured: lock wants v2 while the tree holds v1 ->
+ * v2 installed), is a no-op when the tree matches, and refuses by name, with the command and its
+ * exit, before anything is staged. It cannot see bytes differing inside a package whose version
+ * already matches; that stays the digest check's job, which now runs on a tree that agrees with its
+ * lock.
+ */
+function matchInstall(): MatchedInstall {
+  const lockPath = join(ROOT, "bun.lock")
+  if (!existsSync(lockPath)) {
+    fail("install mismatch", `no bun.lock at ${lockPath}; the staged installs cannot be matched to a lock`)
+  }
+  const lockSha256Prefix = sha256(readFileSync(lockPath)).slice(0, 12)
+  const started = performance.now()
+  const result = spawnSync(process.execPath, ["install", "--frozen-lockfile"], { cwd: ROOT, encoding: "utf8" })
+  const durationMs = Math.round(performance.now() - started)
+  if (result.error) fail("install mismatch", `${INSTALL_COMMAND} in ${ROOT}: ${result.error.message}`)
+  if (result.status !== 0) {
+    const said = `${result.stderr ?? ""}\n${result.stdout ?? ""}`
+      .trim()
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .slice(-4)
+      .join(" | ")
+    fail(
+      "install mismatch",
+      `${INSTALL_COMMAND} in ${ROOT} exited ${String(result.status)}${said === "" ? "" : `: ${said}`}`,
+    )
+  }
+  return {
+    command: INSTALL_COMMAND,
+    lockSha256Prefix,
+    changed: !/\(no changes\)/u.test(result.stdout ?? ""),
+    durationMs,
+  }
+}
+
 function main(options: Parsed): OwnedAppTransportProof {
   const userAndHost = options.transport.slice(4)
+  // #44981: matched before the first host contact, so a run whose installs cannot match its lock
+  // refuses without touching the Mac and without an hour of probing.
+  const install = matchInstall()
 
   // One verbose probe answers reachability, the remote home, and the key ssh verified.
   const reach = sshRun(options, "reachability probe", "host unreachable", `printf '%s\\n%s\\n' "$(hostname)" "$HOME"`, {
@@ -1556,27 +1644,56 @@ function main(options: Parsed): OwnedAppTransportProof {
     if (runtime !== "bun") {
       fail("invalid argv", `the owned-app argv must start with the bun runtime token, got ${JSON.stringify(runtime)}`)
     }
+    // #45070: keep the launcher's exact argv beside the run it started. The run records its selection
+    // source and the cohort ids an explicit list omitted; argv is the independent witness of the list.
+    sshRun(options, "argv write", "argv write failed", `cat > ${shq(`${remoteOutput}/probe-argv.json`)}`, {
+      input: `${JSON.stringify({ argv: [bun, ...probeArgs, "--run-id", options.runId, "--output", remoteOutput] }, null, 2)}\n`,
+    })
     clock.begin("probe")
     // The probe records its own pid before it starts, so a wall that fires while it is still running
     // can be re-attached instead of abandoned (#34834). The shell waits on bun, so the recorded pid
     // outlives the ssh connection that launched it.
     const probePidFile = `${stage}/.owned-app-probe.pid`
     let probe: { stdout: string; stderr: string }
+    let cutOff: string | undefined
     try {
       probe = sshRun(
         options,
         "owned-app probe",
         "owned-app probe failed",
-        `cd ${shq(checkout)} && echo $$ > ${shq(probePidFile)} && ${process.env.TERMINFO_CAPTURE_RUN_ID ? `TERMINFO_CAPTURE_RUN_ID=${shq(process.env.TERMINFO_CAPTURE_RUN_ID)} ` : ""}${remoteSigningIdentity()}${shq(bun)} ${probeArgs.map(shq).join(" ")} --run-id ${shq(options.runId)} --output ${shq(remoteOutput)}`,
+        `cd ${shq(checkout)} && echo $$ > ${shq(probePidFile)} && { ${process.env.TERMINFO_CAPTURE_RUN_ID ? `TERMINFO_CAPTURE_RUN_ID=${shq(process.env.TERMINFO_CAPTURE_RUN_ID)} ` : ""}${remoteSigningIdentity()}${shq(bun)} ${probeArgs.map(shq).join(" ")} --run-id ${shq(options.runId)} --output ${shq(remoteOutput)}; rc=$?; echo $rc > ${shq(`${probePidFile}.exit`)}; exit $rc; }`,
       )
     } catch (error) {
-      if (!isTimeout(error)) throw error
-      console.error(
-        `owned-app probe outlived its ${minutesOf(options.sshTimeoutMs)} min ssh wall on ${userAndHost}; re-attaching rather than abandoning it (#34834)`,
-      )
-      const pid = awaitOutlivedProbe(options, { pidFile: probePidFile, stage, remoteOutput })
-      console.error(`owned-app probe re-attach complete: remote pid ${pid} exited; collecting its record`)
-      probe = { stdout: "", stderr: "" }
+      if (!isTimeout(error)) {
+        // #45040: a probe cut off after admission keeps what it measured; collect that incomplete
+        // record before the failure is reported, instead of throwing away every finished row.
+        if (retainedRunCount(options, remoteOutput) === 1) {
+          cutOff = error instanceof Error ? error.message : String(error)
+          console.error(
+            `owned-app probe failed on ${userAndHost}; collecting its incomplete run before the failure is reported (#45040)`,
+          )
+          probe = { stdout: "", stderr: "" }
+        } else {
+          throw error
+        }
+      } else {
+        console.error(
+          `owned-app probe outlived its ${minutesOf(options.sshTimeoutMs)} min ssh wall on ${userAndHost}; re-attaching rather than abandoning it (#34834)`,
+        )
+        const { pid, exitStatus } = awaitOutlivedProbe(options, { pidFile: probePidFile, stage, remoteOutput })
+        console.error(
+          `owned-app probe re-attach complete: remote pid ${pid} exited (${
+            exitStatus === undefined ? "exit status unreadable" : `status ${String(exitStatus)}`
+          }); collecting its record`,
+        )
+        if (exitStatus !== 0 && retainedRunCount(options, remoteOutput) === 1) {
+          cutOff =
+            exitStatus === undefined
+              ? `remote probe pid ${pid} exited with no readable status`
+              : `remote probe pid ${pid} exited ${String(exitStatus)}`
+        }
+        probe = { stdout: "", stderr: "" }
+      }
     }
     if (/ENOENT|not found/i.test(probe.stdout) && /kitty/i.test(probe.stdout)) {
       fail("kitty absent", `the owned-app probe on ${hostname} could not launch kitty: ${probe.stdout.trim()}`)
@@ -1604,7 +1721,9 @@ function main(options: Parsed): OwnedAppTransportProof {
         }
         return { path, sha256: hash }
       })
-    const runJson = outputs.filter((file) => !file.path.includes("/") && file.path.endsWith(".json"))
+    const runJson = outputs.filter(
+      (file) => !file.path.includes("/") && file.path.endsWith(".json") && file.path !== "probe-argv.json",
+    )
     if (runJson.length !== 1 || !runJson[0]) {
       fail(
         "receipt mismatch",
@@ -1655,6 +1774,7 @@ function main(options: Parsed): OwnedAppTransportProof {
       // A full run's digest is over every staged byte of THIS run. A light run cannot say that, so
       // it carries the marker's digest, named as such, and its own lighter digest beside it.
       check: light ? "light" : "full",
+      install,
       resourceManifestSha256: light && trusted ? trusted.manifestSha256 : local.sha256,
       resourceFiles: light && trusted ? trusted.files : local.files,
       resourceManifestBasis: light ? "stage marker from an earlier full run" : "this run",
@@ -1695,6 +1815,14 @@ function main(options: Parsed): OwnedAppTransportProof {
       fail("receipt mismatch", "the returned receipt differs from the bytes written on the host")
     }
     clock.end("copy-back")
+    // #45040: the probe's failure is reported only after its incomplete run is home, so the operator
+    // can place what was measured (the run itself names every missing id).
+    if (cutOff !== undefined) {
+      fail(
+        "owned-app probe incomplete",
+        `${cutOff}; the run stopped before every probe answered, and the incomplete run collected into ${localOutput} names the missing ids`,
+      )
+    }
     const sealed = new Set(receipt.phases.map((phase) => phase.name))
 
     if (options.removeStage && created) {

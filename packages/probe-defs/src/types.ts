@@ -140,21 +140,32 @@ export type ProbeAttempt =
       msAfterLaunchSettle?: number
     }
 
+/**
+ * Where a run's probe schedule came from (#45070). `cohort` took the suite's own list for the subject kind;
+ * `explicit` was handed an id list, so it can omit cohort ids. `unknown` is a stored run recorded before
+ * the source was retained: it is named, never guessed into one of the other two.
+ */
+export type CollectorSelectionSource = "cohort" | "explicit" | "unknown"
+
 /** Resolved callback intent; an empty list explicitly schedules no work. */
 export interface CollectorSelection {
   ids: string[]
+  source: CollectorSelectionSource
+  /** `explicit` only: cohort ids the handed list omitted, by name. */
+  cohortMissingIds?: string[]
 }
 
 /** Retained collection lifecycle. An absent result preserves a historical recorded start. */
-export type CollectorAttempt = CollectorSelection & {
+export type CollectorAttempt = {
+  ids: string[]
   startedAt?: string
   hostInputs?: Record<string, string>
 } & (
-    | { result: "started" | "completed"; startedAt: string; error?: never }
-    | { result: "empty"; error?: never }
-    | { result: "cancelled" | "failed"; error: string }
-    | { result?: undefined; startedAt: string; error?: never }
-  )
+  | { result: "started" | "completed"; startedAt: string; error?: never }
+  | { result: "empty"; error?: never }
+  | { result: "cancelled" | "failed"; error: string }
+  | { result?: undefined; startedAt: string; error?: never }
+)
 
 export const REPLY_FAILURE_MATCH_STATES = ["matched", "timeout", "no-match"] as const
 export type ReplyFailureMatchState = (typeof REPLY_FAILURE_MATCH_STATES)[number]
@@ -189,6 +200,8 @@ export type ProbeTestInput = Pick<ProbeTestResult, "id" | "status" | "reason" | 
 interface ProbeExecutionTests {
   tests?: ProbeTestInput[]
   criterionBranch?: string
+  /** #45070 (@cto d54497f6): the host refusal this result records, when one caused it. Typed, never free text. */
+  hostGap?: HostGap
 }
 
 /** A reading that says the harness did not finish, not what the terminal did. */
@@ -207,12 +220,36 @@ export function isHarnessOutcome(value: unknown): value is HarnessOutcome {
   return typeof value === "string" && (HARNESS_OUTCOMES as readonly string[]).includes(value)
 }
 
+/**
+ * #45070 (@cto d54497f6): the closed set of refusals that name our own host's missing route, fixture or capture
+ * window rather than the terminal's behaviour. A projection keeps the last decided verdict across one of these,
+ * naming the refusal, and withdraws for every other undecided outcome.
+ */
+export const HOST_GAPS = [
+  // #30723: this context installed no owned input route for the probe.
+  "no-owned-input-route",
+  // #30723: the context has a pointer route, but its hosted qualification has not run yet.
+  "pointer-not-qualified",
+  // The OSC 52 family: no owned clipboard fixture on this run.
+  "no-clipboard-fixture",
+  // OSC 9/777: no owned desktop notification observer on this run.
+  "no-notification-observer",
+  // The row exceeded its wall while its own captures filled it at the measured cadence (#39690).
+  "capture-window",
+] as const
+export type HostGap = (typeof HOST_GAPS)[number]
+export function isHostGap(value: unknown): value is HostGap {
+  return typeof value === "string" && (HOST_GAPS as readonly string[]).includes(value)
+}
+
 export interface ProbeResult {
   featureId: string
   status: ProbeStatus
   attempt: ProbeAttempt
   /** Set only when this result is a harness outcome. Absent means the status is the terminal's. */
   harnessOutcome?: HarnessOutcome
+  /** #45070: set only when a host gap, not the terminal, left this row undecided. */
+  hostGap?: HostGap
   tests: ProbeTestResult[]
   criterionBranch?: string
   rawReplyRef?: string
@@ -227,6 +264,34 @@ export interface ProbeResult {
 /** The short allowlist of observer-only switches a run's `observers` field may record (#37780, @cto e81def55). */
 export const KNOWN_OBSERVERS = ["iterm2: EnableAPIServer true"] as const
 export type KnownObserver = (typeof KNOWN_OBSERVERS)[number]
+
+/** A setting the run's launch config turned on that the app ships otherwise (#44175, @cto f8672cfd). */
+export interface NonDefaultSetting {
+  readonly setting: string
+  readonly value: string
+  readonly default: "off" | "asks-first"
+}
+
+/**
+ * The one declaration of a non-default setting, next to the launch that applies it (@cto bad6bc50): the
+ * exact catalog feature ids it qualifies, never a glob, so a future row the setting does not affect stays plain.
+ */
+export interface NonDefaultSettingDeclaration extends NonDefaultSetting {
+  readonly features: readonly string[]
+}
+
+/** What a run file records: the declaration plus the launch text that applied it, which the parser checks. */
+export interface RunNonDefaultSetting extends NonDefaultSettingDeclaration {
+  /** The config file text or launch argv that turned the setting on; must contain "<setting> = <value>" or "<setting>=<value>". */
+  readonly launchEvidence: string
+}
+
+/** Whether launch text shows the setting applied, as a Lua config line or a --config argv value. */
+export function launchEvidenceApplies(setting: NonDefaultSetting, launchEvidence: string): boolean {
+  const name = setting.setting.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const value = setting.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`(^|[\\s{,=])${name}\\s*=\\s*${value}(\\s|[,}]|$)`).test(launchEvidence)
+}
 
 /** A private in-flight run; intended subject is never measured identity/provenance. */
 export interface RunDraft {
@@ -248,6 +313,8 @@ export interface RunDraft {
   subject?: ProbeSubject
   /** Observer-only switches this run turned on (#37780, @cto e81def55); outside subject identity. */
   observers?: string[]
+  /** A setting this run's launch config turned on that the app ships off or behind a prompt (#44175). */
+  nonDefaultSetting?: RunNonDefaultSetting
   identity?: "verified" | "unverified" | "disputed"
   runtimeIdentity?: HeadlessRuntimeIdentity
   provenance?: RunProvenance
@@ -1858,6 +1925,9 @@ export interface TermProbeSource {
   resetScrollback?: () => Promise<TerminalScrollbackReset>
   /** This run's owned public title surface; empty is a title, and a failed read throws its cause. */
   readTitle?: () => Promise<string>
+  /** A tmux pane's stored OSC 9;4 progress (`#{pane_pb_state}`/`#{pane_pb_progress}`, #44175 B6); null is a
+   * measured unreadable report, absent means no reader. Only the mux that exposes these fields installs it. */
+  readMuxProgress?: () => Promise<{ state: number; value: number | null } | null>
   /**
    * True only for a subject whose title route has an established deciding negative: a title that does not carry
    * the OSC 7 path then reads Unsupported instead of leaving the row open (#33375, @cto 2026-11-11 04:36Z step 4).

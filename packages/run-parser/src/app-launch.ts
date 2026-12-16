@@ -28,6 +28,17 @@ const nonempty = (value: unknown): value is string => typeof value === "string" 
 function fail(path: string, message: string): never {
   throw new Error(`${path}: ${message}`)
 }
+
+/**
+ * A path a retained receipt may carry: absolute, or the home-relative/estate-relative form
+ * finalizeCollectedDraft writes once a person's home or the estate root is relativized (#44970).
+ * Any `..` segment climbs and NUL is refused. Kept local, not imported from @terminfo/probe-defs,
+ * because this module is fetched and run under bare Node with no workspace packages (28216).
+ */
+export function isRetainedPath(value: string): boolean {
+  if (value.includes("\0") || value.split("/").includes("..")) return false
+  return value.startsWith("/") || value === "~" || value.startsWith("~/") || value === "." || value.startsWith("./")
+}
 const asString = (value: unknown, path: string, name: string): string =>
   nonempty(value) ? value : fail(path, `missing ${name}`)
 
@@ -313,8 +324,8 @@ export function parseAppLaunchReceipt(
   )
   const cfBundleVersion = asString(value.cfBundleVersion, path, "appLaunch.cfBundleVersion")
   const executablePath = asString(value.executablePath, path, "appLaunch.executablePath")
-  if (!bundlePath.startsWith("/") || !executablePath.startsWith("/")) {
-    fail(path, "appLaunch bundle and executable paths must be absolute")
+  if (!isRetainedPath(bundlePath) || !isRetainedPath(executablePath)) {
+    fail(path, "appLaunch bundle and executable paths must be absolute or home-relative")
   }
   const executableSha256 = measuredDigest(value.executableSha256, path, "appLaunch.executableSha256")
   if (!object(value.sourceArtifact)) fail(path, "missing appLaunch.sourceArtifact")
@@ -359,7 +370,7 @@ export function parseAppLaunchReceipt(
     sourceArtifact = parseDerivedSourceTree(value.sourceArtifact, path, "appLaunch.sourceArtifact")
   } else if (value.sourceArtifact.kind === undefined) {
     const sourcePath = asString(value.sourceArtifact.path, path, "appLaunch.sourceArtifact.path")
-    if (!sourcePath.startsWith("/")) fail(path, "invalid appLaunch.sourceArtifact")
+    if (!isRetainedPath(sourcePath)) fail(path, "invalid appLaunch.sourceArtifact")
     const sha256 = measuredDigest(value.sourceArtifact.sha256, path, "appLaunch.sourceArtifact.sha256")
     sourceArtifact = { path: sourcePath, sha256 }
   } else {

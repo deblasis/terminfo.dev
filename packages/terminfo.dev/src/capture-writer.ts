@@ -1,7 +1,13 @@
 /** Shared immutable capture finalization and persistence for every collector. */
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { finalizeProbeResult, type CapturedRunDraft, type AssertionType, type ProbeSubject } from "@terminfo/probe-defs"
+import {
+  finalizeProbeResult,
+  relativizeHostPathsInPlace,
+  type CapturedRunDraft,
+  type AssertionType,
+  type ProbeSubject,
+} from "@terminfo/probe-defs"
 
 const DA1_QUERY = "\u001b[c"
 const DA1_REPLY = /\u001b\[\?[0-9;]*c/u
@@ -135,6 +141,16 @@ export function finalizeCollectedDraft(
   })
   // Probe result statuses come only from what this run observed; a stored source answer never sets one (#32246).
   captured.results = captured.results.map((result) => finalizeProbeResult(result))
+  // A recorded reason can carry the collector's own paths: a helper binary, a source file, a keychain. They name
+  // the host's folder layout, and on a person's Mac the account, which the committed content/ tree forbids (#30568).
+  // Custody replies are rewritten the same way, so parseMuxAttachmentProof/outerLaunchMismatch see the `~`/`.`
+  // form they admit and no reply is exempt (#44970). The runner account stays: hosted runners and the Linux
+  // measurement container run as `runner`.
+  const hostPaths = { paths: 0 }
+  relativizeHostPathsInPlace(captured, () => {
+    hostPaths.paths++
+  })
+  if (hostPaths.paths > 0) captured.rawReplies["collector.hostPathsRedacted"] = String(hostPaths.paths)
   return captured
 }
 

@@ -788,7 +788,7 @@ export interface PreparedRun {
 
 /**
  * The largest run file placement writes (#39385). GitHub refuses any pushed file over 100 MiB, and before this check
- * a 103 MiB tmux run passed place, the dry run and check:merge and failed only at the component push. The margin
+ * a 103 MiB tmux run passed place and the dry run and failed only at the component push. The margin
  * leaves room for the corpus copy to match the source byte for byte.
  */
 export const RUN_FILE_MAX_BYTES = 95 * 1024 * 1024
@@ -848,6 +848,23 @@ export async function prepareCollectedRun(
   }
   const { kind, id, version } = loaded.subject
   const os = loaded.subject.os ?? "unknown"
+  if (kind === "term" && id === "alacritty" && os === "linux" && !loaded.subject.mux) {
+    // A roundtrip query grade means the independent clipboard already witnessed the write.
+    // It is therefore a second measurement of the same read, unlike a write-stage failure.
+    const read = loaded.results?.find(({ featureId }) => featureId === "extensions.osc52-read")
+    const roundtrip = loaded.results?.find(({ featureId }) => featureId === "extensions.osc52-clipboard")
+    if (
+      read?.assertionType === "query_reply" &&
+      roundtrip?.assertionType === "query_reply" &&
+      ((read.status === "unsupported" && roundtrip.status === "supported") ||
+        (read.status === "supported" && roundtrip.status === "unsupported"))
+    ) {
+      throw new Error(
+        `${source}: OSC 52 read results disagree: ${read.featureId} is ${read.status}; ` +
+          `${roundtrip.featureId} is ${roundtrip.status}. Collect both probes again in one run.`,
+      )
+    }
+  }
   for (const [label, value] of Object.entries({ id, version, os, runId: loaded.runId })) {
     if (!SAFE_COMPONENT.test(value)) throw new Error(`${source}: unsafe collected ${label}: ${value}`)
   }

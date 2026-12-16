@@ -8,10 +8,11 @@ import {
 import {
   cursorProbe,
   HEADLESS_OBSERVABLE_REVIEW,
-  cursorStyleReadbackDecision,
+  queryCursorStyle,
   focusWithPlainKeyReadback,
   decrpmReading,
-  declaredUntestableResult,
+  notTestedResult,
+  recognizedNotTestedResult,
   parserStateResult,
   probe,
   replyFailure,
@@ -29,6 +30,29 @@ import {
   type RegionReadback,
 } from "./region-readback.ts"
 import { raiseRefusedCapture } from "./refused-capture.ts"
+
+function retainCursorStyleReply(result: ProbeCallbackResult, reply: string): ProbeCallbackResult {
+  const note = (prior?: string) => (prior ? `${prior}; ${reply}` : reply)
+  if (result.observation) {
+    return {
+      ...result,
+      note: note(result.note),
+      observation: { ...result.observation, note: note(result.observation.note) },
+    }
+  }
+  if (result.notTested) {
+    return {
+      ...result,
+      note: note(result.note),
+      notTested: { ...result.notTested, noObservable: note(result.notTested.noObservable) },
+    }
+  }
+  return {
+    ...result,
+    note: note(result.note),
+    tests: result.tests.map((test) => ({ ...test, reason: note(test.reason) })),
+  }
+}
 
 /**
  * CUP inside a DECSTBM region with DECOM on is region-relative, so the marker must land on the
@@ -397,8 +421,8 @@ export const cursorProbes: ProbeDefinition[] = [
             // refuses; a clean toggle or a permanently set reply (Ps 3) is recognition, never a pass. Only a raster
             // read of the cursor decides Supported.
             if (shown !== 4 && hidden !== 4 && ((shown === 1 && hidden === 2) || shown === 3 || hidden === 3)) {
-              return declaredUntestableResult(
-                `Recognized; effect not tested: DECRQM mode 25 reads ${decrpmReading(shown)} after CSI ? 25 h and ${decrpmReading(hidden)} after CSI ? 25 l, and the cursor-visibility effect needs a measured raster of the cursor`,
+              return recognizedNotTestedResult(
+                `DECRQM mode 25 reads ${decrpmReading(shown)} after CSI ? 25 h and ${decrpmReading(hidden)} after CSI ? 25 l, and the cursor-visibility effect needs a measured raster of the cursor`,
                 { shown: decrpmReading(shown), hidden: decrpmReading(hidden) },
               )
             }
@@ -489,48 +513,49 @@ export const cursorProbes: ProbeDefinition[] = [
   },
 
   // DECSCUSR — cursor shape
-  // The setting is reportable through DECRQSS `$ q SP q` (the DECSCUSR selector), the same readback
-  // class as device.decrqss's SGR (`$ q m`) and DECSTBM (`$ q r`) replies. A pixel pair of the
-  // default and bar cursors cannot decide the shape without a same-run pixel check, so the app arm asks
-  // the terminal for its own report first and falls back to the pixel pair when that report is unusable.
+  // The app records the terminal's DECRQSS cursor-style report as context for the same-run pixel controls.
   {
     ...probe(
       "cursor.shape",
       (ctx) => {
         ctx.feed("\x1b[6 q")
         const style = ctx.getCursor().style
-        return parserStateResult(
-          style === null ? null : style === "beam",
-          "DECSCUSR reports a beam cursor after CSI 6 SP q",
-          { style },
-          style === null ? "Cursor style readback is unavailable" : undefined,
-        )
+        if (style === null) return notTestedResult("Cursor style readback is unavailable after CSI 6 SP q", { style })
+        return parserStateResult(style === "beam", "DECSCUSR reports a beam cursor after CSI 6 SP q", { style })
       },
       async (ctx) => {
-        const decided = await cursorStyleReadbackDecision(ctx, "\x1b[6 q", 6)
-        if (decided) return decided
-        if (!ctx.capture) {
-          const note =
-            "no usable DECRQSS cursor-style reply; the public projection returned null and retained no bytes; no pixel readback for shape"
+        ctx.write("\x1b[6 q")
+        const style = await queryCursorStyle(ctx).finally(() => ctx.write("\x1b[0 q"))
+        const reply =
+          style === null
+            ? "no usable DECRQSS cursor-style reply"
+            : `DECRQSS reported cursor style ${style} after CSI 6 SP q`
+        if (!ctx.capture || ctx.captureKind === "text-cells") {
+          if (style === null) return replyFailure(`${reply}; no pixel readback for shape`)
+          const reason = `${reply}; no screenshot measured the cursor shape`
           return {
-            ...replyFailure(note),
-            note,
+            pass: false,
+            response: JSON.stringify({ style }),
+            note: reason,
+            tests: [{ id: "criterion", status: "probe-todo", reason }],
           }
         }
         try {
           const focusRefusal = await focusWithPlainKeyReadback(ctx)
-          if (focusRefusal) return focusRefusal
+          if (focusRefusal) return retainCursorStyleReply(focusRefusal, reply)
           const measured = ctx.captureGeometry ?? (await queryPixelGeometry(ctx))
           if ("missing" in measured) {
-            return replyFailure(`Cursor shape cannot locate its pixels: ${measured.missing}`)
+            return replyFailure(`Cursor shape cannot locate its pixels: ${measured.missing}; ${reply}`)
           }
           ctx.write("\x1b[0m\x1b[2J\x1b[2;1HL  R\x1b[2;3H")
           const cursorCell = await ctx.queryCursorPosition()
           if (cursorCell?.row !== 2 || cursorCell.col !== 3) {
-            return replyFailure(`Cursor shape fixture CPR did not locate row 2 column 3: ${JSON.stringify(cursorCell)}`)
+            return replyFailure(
+              `Cursor shape fixture CPR did not locate row 2 column 3: ${JSON.stringify(cursorCell)}; ${reply}`,
+            )
           }
           const read = collectorRegionRead(ctx)
-          if (!read) return methodUnavailable("Cursor shape has no owned region reader")
+          if (!read) return methodUnavailable(`Cursor shape has no owned region reader; ${reply}`)
           const region = { top: cursorCell.row, left: cursorCell.col, bottom: cursorCell.row, right: cursorCell.col }
           const capture = (label: string, role: "control" | "target" = "control") =>
             read({ role, label, region, pixelGeometry: measured.geometry })
@@ -541,7 +566,7 @@ export const cursorProbes: ProbeDefinition[] = [
             () => capture("Steady block stability first"),
             () => capture("Steady block stability second"),
           )
-          if (pair.refusal) return pair.refusal
+          if (pair.refusal) return retainCursorStyleReply(pair.refusal, reply)
           const block = pair.second
           ctx.write("\x1b[6 q")
           const bar = await capture("Steady bar cursor", "target")
@@ -553,6 +578,7 @@ export const cursorProbes: ProbeDefinition[] = [
           const hidden = await capture("Hidden steady block cursor")
           const frames = [block, bar, underline, madeUp, hidden].map((reading) => reading.frame)
           const response = JSON.stringify({
+            style,
             cursorCell,
             region,
             geometry: measured,
@@ -574,7 +600,7 @@ export const cursorProbes: ProbeDefinition[] = [
             frames,
             screenshotRef: bar.frame.ref,
           })
-          if (cropRefusal) return cropRefusal
+          if (cropRefusal) return retainCursorStyleReply(cropRefusal, reply)
           const status =
             madeUp.regionDigest !== block.regionDigest
               ? "probe-invalid"
@@ -583,7 +609,7 @@ export const cursorProbes: ProbeDefinition[] = [
                 : bar.regionDigest === block.regionDigest || bar.regionDigest === underline.regionDigest
                   ? "unsupported"
                   : "supported"
-          const note =
+          const pixelNote =
             status === "probe-invalid"
               ? "Made-up cursor style 99 changed the steady block; the probe controls are invalid"
               : status === "probe-todo"
@@ -593,6 +619,7 @@ export const cursorProbes: ProbeDefinition[] = [
                   : bar.regionDigest === underline.regionDigest
                     ? "Steady bar request was drawn as underline"
                     : "Observed steady bar pixels distinct from steady block and underline with passing same-run controls"
+          const note = `${pixelNote}; ${reply}`
           const conclusive = status === "supported" || status === "unsupported"
           return {
             pass: status === "supported",

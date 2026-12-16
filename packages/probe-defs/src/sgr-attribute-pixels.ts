@@ -51,6 +51,8 @@ export interface SgrPixels {
   readonly pattern: string
   /** Horizontal centroid of the inked pixels inside the first glyph's cell, per row. */
   readonly firstCellCentroids: ReadonlyArray<number | null>
+  /** Horizontal ink centroids for each sample cell, measured only for italic grading. */
+  readonly cellCentroids?: ReadonlyArray<ReadonlyArray<number | null>>
 }
 
 /** What one row's predicate reads: its own target, the plain sample, and named same-run controls. */
@@ -71,7 +73,7 @@ export interface SgrPixelVerdict {
   readonly note: string
 }
 
-export type SgrPixelPredicate = (reading: SgrPixelReading) => SgrPixelVerdict
+export type SgrPixelPredicate = (reading: SgrPixelReading, targetFrame?: ObservationFrame) => SgrPixelVerdict
 
 /** A same-run control phase the row's own predicate reads beside the plain sample. */
 export interface SgrPixelReference {
@@ -90,11 +92,18 @@ const channelDistance = (left: number, right: number) =>
 const packedAt = (rgb: Uint8Array, index: number) =>
   ((rgb[index * 3] ?? 0) << 16) | ((rgb[index * 3 + 1] ?? 0) << 8) | (rgb[index * 3 + 2] ?? 0)
 
+const isInked = (rgb: Uint8Array, index: number, background: number, contrast: number) =>
+  Math.round((channelDistance(packedAt(rgb, index), background) / Math.max(1, contrast)) * 255) > COVERAGE_MIN
+
 /**
  * Read one cropped frame's pixels as a style signature. Null when the arm handed back no RGB for
  * this crop: the predicate then refuses, because a signature it cannot measure is never evidence.
  */
-export function sgrPixelsOf(frame: ObservationFrame | undefined, sampleCells: number): SgrPixels | null {
+export function sgrPixelsOf(
+  frame: ObservationFrame | undefined,
+  sampleCells: number,
+  measureGlyphs = false,
+): SgrPixels | null {
   if (!frame || frame.kind === "text-cells") return null
   // A replayed frame carries no pixels of its own; it names the retained PNG it was decoded from, and the
   // crop is read back from that (#39295, @cto 2026-11-29 04:31Z). A live frame already carries them and
@@ -133,29 +142,35 @@ export function sgrPixelsOf(frame: ObservationFrame | undefined, sampleCells: nu
       ink = colour
     }
   }
-  const inkDistance = channelDistance(ink, background) || 1
-  const inked = (index: number) =>
-    Math.round((channelDistance(packedAt(rgb, index), background) / inkDistance) * 255) > COVERAGE_MIN
-  const firstCellWidth = Math.max(1, Math.round(width / Math.max(1, sampleCells)))
+  const contrast = channelDistance(ink, background)
+  const inked = (index: number) => isInked(rgb, index, background, contrast)
+  const cellWidth = Math.max(1, Math.round(width / Math.max(1, sampleCells)))
+  const measuredCells = measureGlyphs ? Math.max(1, sampleCells) : 1
+  const cellSums = Array<number>(measuredCells).fill(0)
+  const cellCounts = Array<number>(measuredCells).fill(0)
+  const cellCentroids = Array.from({ length: measuredCells }, () => [] as Array<number | null>)
   const rows: number[] = []
   const bands: number[] = []
-  const firstCellCentroids: Array<number | null> = []
   let inkCount = 0
   for (let y = 0; y < height; y++) {
     let count = 0
-    let firstSum = 0
-    let firstInked = 0
+    cellSums.fill(0)
+    cellCounts.fill(0)
     for (let x = 0; x < width; x++) {
       if (!inked(y * width + x)) continue
       count++
-      if (x < firstCellWidth) {
-        firstSum += x
-        firstInked++
+      if (x < measuredCells * cellWidth) {
+        const cell = Math.floor(x / cellWidth)
+        cellSums[cell] = (cellSums[cell] ?? 0) + (x % cellWidth)
+        cellCounts[cell] = (cellCounts[cell] ?? 0) + 1
       }
     }
     rows.push(count)
     inkCount += count
-    firstCellCentroids.push(firstInked === 0 ? null : Math.round((firstSum / firstInked) * 10) / 10)
+    cellCentroids.forEach((centroids, cell) => {
+      const covered = cellCounts[cell] ?? 0
+      centroids.push(covered === 0 ? null : (cellSums[cell] ?? 0) / covered)
+    })
     if (count >= Math.floor(width * LINE_SHARE)) bands.push(y)
   }
   // The pattern of the lowest full-width line, else of the LOWEST partly inked row: a dashed or
@@ -188,11 +203,14 @@ export function sgrPixelsOf(frame: ObservationFrame | undefined, sampleCells: nu
     background,
     ink,
     inkCount,
-    contrast: channelDistance(ink, background),
+    contrast,
     rows,
     bands,
     pattern,
-    firstCellCentroids,
+    firstCellCentroids: (cellCentroids[0] ?? []).map((centroid) =>
+      centroid === null ? null : Math.round(centroid * 10) / 10,
+    ),
+    ...(measureGlyphs ? { cellCentroids } : {}),
   }
 }
 
@@ -214,12 +232,12 @@ function sgrLines(pixels: SgrPixels): SgrLine[] {
 
 const ratio = (value: number, base: number) => (base === 0 ? 1 : value / base)
 
-/** Slanted-glyph measurement: the mean left-edge drift of the first glyph, in pixels per row. */
-function slope(centroids: ReadonlyArray<number | null>): number {
+/** Fit the horizontal drift of a glyph over rows with ink in both samples. */
+function slope(centroids: ReadonlyArray<number | null>): number | null {
   const points = centroids
     .map((value, index) => ({ index, value }))
     .filter((point): point is { index: number; value: number } => point.value !== null)
-  if (points.length < 5) return 0
+  if (points.length < 5) return null
   const meanX = points.reduce((sum, point) => sum + point.index, 0) / points.length
   const meanY = points.reduce((sum, point) => sum + point.value, 0) / points.length
   let numerator = 0
@@ -429,16 +447,36 @@ export const italicPixels: SgrPixelPredicate = (reading) => {
   const inverse = drawnAsInverse(reading)
   if (inverse) return inverse
   const ink = ratio(target.inkCount, plain.inkCount)
-  const slant = slope(target.firstCellCentroids) - slope(plain.firstCellCentroids)
+  const slants =
+    target.cellCentroids
+      ?.flatMap((targetRows, cell) => {
+        const plainRows = plain.cellCentroids?.[cell]
+        if (!plainRows) return []
+        const drift = slope(
+          targetRows.map((targetX, row) => {
+            const plainX = plainRows[row]
+            return targetX !== null && plainX != null ? targetX - plainX : null
+          }),
+        )
+        return drift === null ? [] : [drift]
+      })
+      .sort((left, right) => left - right) ?? []
+  const slant = slants[Math.floor(slants.length / 2)]
+  if (slants.length < 3 || slant === undefined) {
+    return {
+      status: "probe-todo",
+      note: `only ${slants.length} glyphs have enough ink in both samples to measure slant`,
+    }
+  }
   if (ink <= 1.06 && slant <= -0.02) {
     return {
       status: "supported",
-      note: `the first glyph slants ${Math.abs(slant).toFixed(2)} px per row with ink ${ink.toFixed(2)}x the plain sample`,
+      note: `median slant across ${slants.length} glyphs is ${Math.abs(slant).toFixed(2)} px per row with ink ${ink.toFixed(2)}x plain`,
     }
   }
   return {
     status: "probe-todo",
-    note: `ink is ${ink.toFixed(2)}x plain and the first glyph slant is ${slant.toFixed(2)} px per row: no italic slant measured`,
+    note: `ink is ${ink.toFixed(2)}x plain and median slant across ${slants.length} glyphs is ${slant.toFixed(2)} px per row: no italic slant measured`,
   }
 }
 
@@ -469,7 +507,36 @@ export const underlineDoublePixels: SgrPixelPredicate = (reading) => {
   }
 }
 
-export const underlineCurlyPixels: SgrPixelPredicate = (reading) => {
+// A shallow wave can ink every column on its center row (WezTerm 01e34572). On its outer rows,
+// the visible peaks and troughs alternate along the crop. Symmetric edges can vary in thickness
+// but do not alternate between upper-only and lower-only columns.
+function hasWaveAroundBand(target: SgrPixels, rows: readonly number[], frame?: ObservationFrame): boolean {
+  if (frame?.kind === "text-cells") return false
+  const rgb = frame?.rendering?.rgb
+  const upper = rows[0]
+  const lower = rows.at(-1)
+  if (!rgb || upper === undefined || lower === undefined || rows.length < 3) return false
+  if (target.bands.includes(upper) || target.bands.includes(lower)) return false
+
+  const { width, background, contrast } = target
+  let peaks = 0
+  let troughs = 0
+  let turns = 0
+  let previous = 0
+  for (let col = 0; col < width; col++) {
+    const topInk = isInked(rgb, upper * width + col, background, contrast)
+    const bottomInk = isInked(rgb, lower * width + col, background, contrast)
+    if (topInk === bottomInk) continue
+    const side = topInk ? 1 : -1
+    if (topInk) peaks++
+    else troughs++
+    if (previous !== 0 && previous !== side) turns++
+    previous = side
+  }
+  return turns >= 4 && Math.min(peaks, troughs) >= Math.floor(width * 0.2)
+}
+
+export const underlineCurlyPixels: SgrPixelPredicate = (reading, targetFrame) => {
   const { unchanged, plain, target } = reading
   if (unchanged) return drewNothing
   const inverse = drawnAsInverse(reading)
@@ -479,14 +546,19 @@ export const underlineCurlyPixels: SgrPixelPredicate = (reading) => {
   if (reading.sameAs("italic underline")) {
     return { status: "unsupported", note: "drawn as italic text over a single underline (4:3 read as 4;3)" }
   }
-  const placement = linePlacement(target, plain)
-  if (placement.below.length >= 1) return { status: "unsupported", note: "drawn as a straight underline" }
-  const partial = partialBelowGlyphs(target, plain).rows
-  if (partial.length >= 3) return { status: "supported", note: `a wave across ${partial.length} rows below the glyphs` }
+  const { below } = linePlacement(target, plain)
+  const { rows, groups } = partialBelowGlyphs(target, plain)
+  if (below.length > 0) {
+    if (below.length === 1 && groups.length === 1 && hasWaveAroundBand(target, rows, targetFrame)) {
+      return { status: "supported", note: `alternating peaks and troughs across ${rows.length} rows below the glyphs` }
+    }
+    return { status: "unsupported", note: "drawn as a straight underline" }
+  }
+  if (rows.length >= 3) return { status: "supported", note: `a wave across ${rows.length} rows below the glyphs` }
   return (
     noUnderlineDrawn(reading) ?? {
       status: "probe-todo",
-      note: `${partial.length} partial rows below the glyphs: no wave measured`,
+      note: `${rows.length} partial rows below the glyphs: no wave measured`,
     }
   )
 }
@@ -665,8 +737,8 @@ export function attributePixelCapture(
         if (digest("handled") === plain) {
           return result(run, id, "probe-todo", `${id}: handled control drew nothing; capture is blind`)
         }
-        const of = (name: string) =>
-          sgrPixelsOf(run.measured.find((entry) => entry.name === name)?.capture.frame, sample.length)
+        const frame = (name: string) => run.measured.find((entry) => entry.name === name)?.capture.frame
+        const of = (name: string) => sgrPixelsOf(frame(name), sample.length, predicate === italicPixels)
         const plainPixels = of("plain")
         const targetPixels = of("target")
         if (!plainPixels || !targetPixels) {
@@ -681,13 +753,16 @@ export function attributePixelCapture(
             `${id}: the capture arm returned no in-process pixels for the sample${refused === undefined ? "" : `, and its retained crop could not be read back (${refused})`}, so the predicate cannot read its signature`,
           )
         }
-        const verdict = predicate({
-          plain: plainPixels,
-          target: targetPixels,
-          unchanged: digest("target") === plain,
-          sameAs: (name) => run.measured.some((entry) => entry.name === name) && digest(name) === digest("target"),
-          reference: of,
-        })
+        const verdict = predicate(
+          {
+            plain: plainPixels,
+            target: targetPixels,
+            unchanged: digest("target") === plain,
+            sameAs: (name) => run.measured.some((entry) => entry.name === name) && digest(name) === digest("target"),
+            reference: of,
+          },
+          frame("target"),
+        )
         return result(run, id, verdict.status, `${id}: ${verdict.note}`)
       },
     )

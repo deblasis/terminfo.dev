@@ -28,7 +28,7 @@ import {
   withUnhandledModeReport,
   NO_INPUT_ROUTE,
 } from "./helpers.ts"
-import { hasAuditedOscInterfaceAbsence, kittyKeyboardFlagProbe, unhandledOscReportResult } from "./extensions.ts"
+import { hasAuditedOscInterfaceAbsence, unhandledOscReportResult } from "./extensions.ts"
 import { queryPixelGeometry, type PixelGeometry } from "./region-readback.ts"
 
 const inputDefinitions: ProbeDefinition[] = [
@@ -38,7 +38,7 @@ const inputDefinitions: ProbeDefinition[] = [
   },
 
   // Negotiation only; actual key encoding requires an input-event observation.
-  kittyKeyboardFlagProbe("input.csi-u", 1, 1),
+  csiUProbe(),
 
   {
     ...probe("input.pixel-mouse", (ctx) => mouseEncodingLib(ctx, "pixel"), pixelMouse, "input_bytes"),
@@ -129,13 +129,13 @@ const SGR_MOUSE_RELEASE = /\x1b\[<\d+;\d+;\d+m/
 
 function xtestCoverage(kind?: string, mechanism = "XTEST"): ProbeCallbackResult {
   // No installed route is the named PROBE TODO (NO_INPUT_ROUTE), never a declared Untestable.
-  if (!kind) return notTestedResult(NO_INPUT_ROUTE, { input: false })
+  if (!kind) return notTestedResult(NO_INPUT_ROUTE, { input: false }, "no-owned-input-route")
   return notTestedResult(`OS-level ${mechanism} ${kind}`, { input: false })
 }
 
 /**
  * #39371: a skipped-probe DEC mode queries DECRPM before falling back to a missing-route TODO.
- * Recognition (Ps 1/2/3) grades Untestable ("Recognized; effect not tested", #38772 rule A);
+ * Recognition (Ps 1/2/3) grades a recognized PROBE TODO (RECOGNIZED_NOT_TESTED_PREFIX, #44175);
  * Ps 4 grades Unsupported for pure DEC modes (never for DECKPAM mode 66, where ESC=/ESC> may still work);
  * Ps 0 or no reply keeps the named missing-route PROBE TODO (@cto 1870a1b3).
  */
@@ -419,6 +419,61 @@ function invalidInteraction(reason: string, observed: Record<string, unknown>): 
     note: reason,
     response: JSON.stringify(observed),
     tests: [{ id: "criterion", status: "probe-invalid", reason }],
+  }
+}
+
+const CSI_U_CTRL_I = /^\x1b\[105;5u$/
+
+/**
+ * #44175 A7: the row's claim is the fixterms (CSI u) key encoding, but the probe only asked the kitty
+ * keyboard flags question — no key was ever pressed. Press Ctrl+I after a flags push and read the bytes.
+ * A library row needs a controlled key press with a state-coupled encoder. This callback leaves that
+ * measurement open and retains whether the adapter provides an encoder.
+ */
+function csiUProbe(): ProbeDefinition {
+  return {
+    ...probe(
+      "input.csi-u",
+      (ctx) =>
+        notTestedResult(
+          "CSI u needs a controlled key press after the keyboard-flags push; this library probe does not perform that check",
+          { keyEncoderAvailable: ctx.encodeKey !== undefined },
+        ),
+      async (ctx) => {
+        const input = ctx.input
+        const readInput = ctx.readInput
+        if (!input || !readInput) return xtestCoverage(undefined, inputMechanism(ctx))
+        ctx.write("\x1b[>1u")
+        try {
+          const control = await deliveryControl(
+            () => input.injectKey("a"),
+            readInput,
+            PLAIN_A,
+            "XTEST delivery control failed: plain a did not reach the app",
+          )
+          const report = (
+            await readInput(/^(?:\x09|\x1b\[105;5u|\x1b\[27;5;105~)$/, 1000, () => input.injectKey("ctrl+i"))
+          )?.[0]
+          if (!report) {
+            throw new Error("XTEST ctrl+i did not reach the app after a successful delivery control")
+          }
+          const observed = { control, report }
+          const expected = "OS XTEST ctrl+i encodes as CSI 105;5u after a flags push and a plain-a delivery control"
+          if (CSI_U_CTRL_I.test(report)) return interactionResult("csi-u:ctrl+i", expected, observed)
+          if (report === "\x09" || report === "\x1b[27;5;105~") {
+            return unsupportedInteraction("csi-u:ctrl+i", expected, observed)
+          }
+          return invalidInteraction(
+            `ctrl+i encoded as ${JSON.stringify(report)}, which is neither a legacy TAB nor CSI u`,
+            observed,
+          )
+        } finally {
+          ctx.write("\x1b[<u")
+        }
+      },
+      "input_bytes",
+    ),
+    libAssertionType: "input_bytes",
   }
 }
 

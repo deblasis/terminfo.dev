@@ -748,6 +748,7 @@ test.each(["missing-outer", "wrong-outer", "missing-attachment", "invalid-attach
 // version to the normalized subject. The tmux journey alone cannot expose that representation gap.
 test.each([
   ["tmux", "valid"],
+  ["tmux", "home-relative"],
   ["tmux", "wrong-capture"],
   ["tmux", "wrong-owner"],
   ["screen", "valid"],
@@ -756,7 +757,12 @@ test.each([
 ] as const)("Darwin %s attachment join: %s", async (mux, fault) => {
   const f = await fixture()
   const launchRunId = "12".repeat(16)
-  const executablePath = "/Applications/kitty.app/Contents/MacOS/kitty"
+  // A real macOS record can name the person's own install; the collector must retain it home-relative so the
+  // committed content/ tree publishes no account, while the placement custody join still proves the same owner.
+  const homeOwner = fault === "home-relative"
+  const executablePath = homeOwner
+    ? "/Users/codi/Applications/kitty.app/Contents/MacOS/kitty"
+    : "/Applications/kitty.app/Contents/MacOS/kitty"
   const bootId = "A1B2C3D4-1111-2222-3333-444455556666"
   const outerTerminal = { pid: 55770, startedAtEpochSeconds: 1792678806 }
   const digest = (s: string) => hash(Buffer.from(s))
@@ -765,13 +771,19 @@ test.each([
     executablePath,
     outerTerminal,
     bootId,
-    marker: { flag: "--config", value: `/tmp/kitty-${launchRunId}.conf` },
-    identityFile: { path: "/tmp/run/owner-tty.txt", sha256: digest("owner tty") },
+    marker: {
+      flag: "--config",
+      value: homeOwner ? `/Users/codi/Library/kitty-${launchRunId}.conf` : `/tmp/kitty-${launchRunId}.conf`,
+    },
+    identityFile: {
+      path: homeOwner ? "/Users/codi/Library/run/owner-tty.txt" : "/tmp/run/owner-tty.txt",
+      sha256: digest("owner tty"),
+    },
     runFileSha256: digest("run config"),
     autoUpdate: {
       key: "SUEnableAutomaticChecks",
       value: "0",
-      plistPath: "/tmp/run/preferences.plist",
+      plistPath: homeOwner ? "/Users/codi/Library/Preferences/kitty.plist" : "/tmp/run/preferences.plist",
       plistSha256: digest("preferences"),
     },
   })
@@ -899,8 +911,14 @@ test.each([
     else screenDraft.outerApp!.rawReplies["collector.outerLaunch"] = screenLaunch
   }
   writeFileSync(f.source, JSON.stringify(finalizeCollectedDraft(draft as CapturedRunDraft)))
-  if (fault === "valid") {
-    expect(readFileSync(await placeCollectedRun(f.source, f.manifest, f.content))).toEqual(readFileSync(f.source))
+  if (fault === "valid" || fault === "home-relative") {
+    const placed = readFileSync(await placeCollectedRun(f.source, f.manifest, f.content))
+    expect(placed).toEqual(readFileSync(f.source))
+    if (homeOwner) {
+      // Retained as `~`, so the committed record names no account and the same text joins the custody proof.
+      expect(placed.toString("utf8")).not.toMatch(/\/Users\/codi/)
+      expect(placed.toString("utf8")).toContain("~/Applications/kitty.app/Contents/MacOS/kitty")
+    }
   } else {
     await expect(placeCollectedRun(f.source, f.manifest, f.content)).rejects.toThrow(
       fault === "missing-outer-launch"
@@ -1383,6 +1401,32 @@ test("refuses capture-refused rows even when the record declares a selection", a
   raw["collector.selection"] = JSON.stringify({ ids: [results[0]!.featureId] })
   f.save()
   await expect(placeCollectedRun(f.source, f.manifest, f.content)).rejects.toThrow(/refused capture geometry/)
+})
+
+test("refuses a direct Linux Alacritty run whose two OSC 52 read results disagree", async () => {
+  const f = await fixture()
+  const historical = JSON.parse(
+    readFileSync(
+      join(import.meta.dirname, "../content/probes-apps/alacritty-0.17.0-linux-0a4fa5564e98528d2a1c99d27dab8077.json"),
+      "utf8",
+    ),
+  ) as typeof f.run
+  const readIds = ["extensions.osc52-read", "extensions.osc52-clipboard"]
+  f.run.subject = historical.subject
+  f.run.intendedSubject = historical.intendedSubject
+  delete f.run.runtimeIdentity
+  f.run.results = [
+    ...f.run.results!.filter(({ featureId }) => !readIds.includes(featureId)),
+    ...historical.results!.filter(({ featureId }) => readIds.includes(featureId)),
+  ]
+  f.run.assertions = historical.assertions.filter(({ featureId }) => readIds.includes(featureId))
+  f.run.rawReplies = Object.fromEntries(readIds.map((id) => [id, historical.rawReplies[id]!]))
+  f.save()
+
+  await expect(placeCollectedRun(f.source, f.manifest, f.content)).rejects.toThrow(
+    /OSC 52 read results disagree: extensions\.osc52-read is unsupported; extensions\.osc52-clipboard is supported/,
+  )
+  expect(readdirSync(join(f.content, "probes-apps"))).toEqual([])
 })
 
 // The exact record @cpo/term withdrew (terminfo 4f2c8f216ac): the wezterm/macos context of hosted run

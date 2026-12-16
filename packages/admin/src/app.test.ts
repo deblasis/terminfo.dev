@@ -31,6 +31,8 @@ import {
   launchPreparedCli,
   prepareCliLaunch,
   stopLaunchedApp,
+  APP_NON_DEFAULT_SETTINGS,
+  weztermConfigText,
   type AppLaunch,
 } from "./app.ts"
 import {
@@ -127,6 +129,7 @@ vi.mock("node:child_process", () => ({
     if (binary === "/bin/ps") return "Thu Oct 22 14:20:06 2026\n"
     if (binary === "/usr/sbin/sysctl") return "a1b2c3d4-1111-2222-3333-444455556666\n"
     if (binary === "/usr/bin/defaults") return "0\n"
+    if (binary.endsWith("/stable") && args[0] === "--version") return "Oz v0.2026.12.09.08.19.stable_01\n"
     return binary.endsWith("/wezterm") && args[0] === "--version" ? "wezterm 2.15\n" : "2.15\n"
   }),
   execSync: vi.fn(() => "2.15\n"),
@@ -385,6 +388,71 @@ test.each([undefined, "stale-parent"])("WezTerm preparation replaces inherited t
   } finally {
     vi.unstubAllEnvs()
   }
+})
+
+// #44175 (@cto bad6bc50): the run records the setting its launch applied, with the config text read back as evidence.
+test("WezTerm preparation hands the collector its one declared non-default setting and the config it wrote", () => {
+  const version = "20240203-110809-5046fc22"
+  vi.mocked(execFileSync).mockReturnValueOnce(`wezterm ${version}\n`)
+  vi.mocked(readFileSync).mockImplementation(((path: string) =>
+    path === "/private/run/wezterm-private-run.lua" ? "return { enable_kitty_keyboard = true }\n" : "/dev/ttys009\n") as never)
+  try {
+    const prepared = prepareCliLaunch("wezterm", {
+      id: "private-run",
+      directory: "/private/run",
+      scriptPath: "/private/run/serve.sh",
+    })
+    expect(writeFileSync).toHaveBeenCalledWith(
+      "/private/run/wezterm-private-run.lua",
+      weztermConfigText(APP_NON_DEFAULT_SETTINGS.wezterm!),
+      { flag: "wx", mode: 0o600 },
+    )
+    expect(JSON.parse(prepared.env.TERMINFO_NON_DEFAULT_SETTING!)).toEqual({
+      ...APP_NON_DEFAULT_SETTINGS.wezterm,
+      launchEvidence: "return { enable_kitty_keyboard = true }\n",
+    })
+  } finally {
+    vi.mocked(readFileSync).mockImplementation((() => "/dev/ttys009\n") as never)
+  }
+})
+
+test("an app without a declared setting hands the collector none", () => {
+  vi.mocked(execFileSync).mockReturnValueOnce("alacritty 0.17.0\n")
+  const prepared = prepareCliLaunch("alacritty", { id: "private-run", directory: "/private/run", scriptPath: "/private/run/serve.sh" })
+  expect(prepared.env.TERMINFO_NON_DEFAULT_SETTING).toBeUndefined()
+})
+
+// #44175 (@cto bad6bc50): the Linux launcher and the macOS CI step read the same declaration, never a typed copy.
+test("the Linux launcher generates the WezTerm setting from the one declaration", async () => {
+  const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
+  const { execFileSync: realExec } = await vi.importActual<typeof import("node:child_process")>("node:child_process")
+  const root = join(import.meta.dirname, "..", "..", "..")
+  const declaration = join(root, "packages", "admin", "src", "non-default-settings.json")
+  const setting = APP_NON_DEFAULT_SETTINGS.wezterm!
+  const linux = fs.readFileSync(join(root, "scripts", "linux-container-run.sh"), "utf8")
+  // The launcher never types the setting: it reads the declaration file.
+  expect(linux).toContain("packages/admin/src/non-default-settings.json")
+  expect(linux).not.toMatch(new RegExp(`${setting.setting}\\s*=\\s*${setting.value}`))
+  // The exact jq program the launcher runs gives the app def's config line.
+  const linuxLine = realExec("jq", ["-r", ".wezterm | \"return { \\(.setting) = \\(.value) }\"", declaration], { encoding: "utf8" })
+  expect(linux).toContain(`jq -r '"return { \\(.setting) = \\(.value) }"'`)
+  expect(linuxLine).toBe(weztermConfigText(setting))
+})
+
+test("the macOS CI step generates the WezTerm --config from the one declaration", async () => {
+  const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
+  const { execFileSync: realExec } = await vi.importActual<typeof import("node:child_process")>("node:child_process")
+  const root = join(import.meta.dirname, "..", "..", "..")
+  const declaration = join(root, "packages", "admin", "src", "non-default-settings.json")
+  const setting = APP_NON_DEFAULT_SETTINGS.wezterm!
+  const workflow = fs.readFileSync(join(root, ".github", "workflows", "macos-measurement.yml"), "utf8")
+  // The workflow never types the setting: it reads the declaration file.
+  expect(workflow).toContain("packages/admin/src/non-default-settings.json")
+  expect(workflow).not.toMatch(new RegExp(`${setting.setting}\\s*=\\s*${setting.value}`))
+  // The exact jq program the step runs gives the app def's setting=value.
+  const ciArg = realExec("jq", ["-r", ".wezterm | \"\\(.setting)=\\(.value)\"", declaration], { encoding: "utf8" }).trim()
+  expect(workflow).toContain(`jq -r '"\\(.setting)=\\(.value)"'`)
+  expect(ciArg).toBe(`${setting.setting}=${setting.value}`)
 })
 
 test("the owned-window admission passes an iTerm2 run-scoped launch, with no live app", () => {
@@ -1348,10 +1416,14 @@ describe("WezTerm cli-process arm", () => {
     )
     const [binary, args] = vi.mocked(spawn).mock.calls[0]!
     expect(captureTerminalAppReceipt).toHaveBeenCalledWith(ownedWindow, 555, "2.15", [binary, ...args!])
-    expect(writeFileSync).toHaveBeenCalledWith("/private/run/wezterm-private-run.lua", "return {}\n", {
-      flag: "wx",
-      mode: 0o600,
-    })
+    expect(writeFileSync).toHaveBeenCalledWith(
+      "/private/run/wezterm-private-run.lua",
+      "return { enable_kitty_keyboard = true }\n",
+      {
+        flag: "wx",
+        mode: 0o600,
+      },
+    )
     expect(runScopedMarker).toHaveBeenCalledWith({
       appName: "WezTerm",
       runId: "private-run",
@@ -2060,6 +2132,7 @@ describe("App version diagnostics", () => {
       const output = vi.spyOn(console, "log").mockImplementation(() => {})
       vi.mocked(execFileSync).mockImplementation((file, args = []) => {
         if (String(file).endsWith("/wezterm") && args[0] === "--version") return reply
+        if (String(file).endsWith("/stable") && args[0] === "--version") return "Oz v0.2026.12.09.08.19.stable_01\n"
         return String(args.at(-1)).includes("WezTerm.app") ? "0.1.0\n" : "2.15\n"
       })
       try {
@@ -2070,6 +2143,32 @@ describe("App version diagnostics", () => {
           )
         } else {
           await expect(handleApp(undefined, {})).rejects.toThrow(/WezTerm.*wezterm.*--version/)
+        }
+        expect(createProbeRun).not.toHaveBeenCalled()
+      } finally {
+        output.mockRestore()
+      }
+    },
+  )
+
+  // Warp's plist reads 0.2026.12.09.08.19.01 while its binary and session name v0.2026.12.09.08.19.stable_01.
+  test.each(["Oz v0.2026.12.09.08.19.stable_01\n", "", "Oz\n"])(
+    "Warp version comes from its executable: %j",
+    async (reply) => {
+      const output = vi.spyOn(console, "log").mockImplementation(() => {})
+      vi.mocked(execFileSync).mockImplementation((file, args = []) => {
+        if (String(file).endsWith("/stable") && args[0] === "--version") return reply
+        if (String(file).endsWith("/wezterm") && args[0] === "--version") return "wezterm 2.15\n"
+        return String(args.at(-1)).includes("Warp.app") ? "0.2026.12.09.08.19.01\n" : "2.15\n"
+      })
+      try {
+        if (reply.startsWith("Oz v")) {
+          await handleApp(undefined, {})
+          expect(output.mock.calls.map(([line]) => String(line)).find((line) => line.includes("Warp"))).toContain(
+            "v0.2026.12.09.08.19.stable_01",
+          )
+        } else {
+          await expect(handleApp(undefined, {})).rejects.toThrow(/Warp.*Expected "Oz/)
         }
         expect(createProbeRun).not.toHaveBeenCalled()
       } finally {

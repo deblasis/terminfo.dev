@@ -21,6 +21,7 @@ import {
   utf8DecodingRefusal,
   sgrProbe,
   readCollectorSelection,
+  describeCollectorSelection,
   readCollectorAttempt,
   recordCollectorSelection,
   recordCollectorAttempt,
@@ -48,6 +49,70 @@ import type {
   TermProbeSource,
 } from "./types.ts"
 const attempt = { scope: "probe" as const, startedAt: "2026-10-21T05:00:00.000Z" }
+
+it.each([true, false])("measures the counted OSC 720 in the library and tmux arms (%s)", async (acceptCount) => {
+  const probe = extensionsProbes.find(({ id }) => id === "extensions.osc720-scroll-up")!
+  const target = "\x1b]720;3\x07"
+  const commands: string[] = []
+  let offset = 7
+  const getScrollback = () => ({ totalLines: 31, screenLines: 24, viewportOffset: offset })
+  const write = (text: string) => {
+    if (!text.startsWith("\x1b]720")) return
+    commands.push(text)
+    if (acceptCount && text === target) offset -= 3
+  }
+  const reset = () => {
+    offset = 7
+  }
+  const fromLibrary = probe.lib!({
+    capabilities: {},
+    getScrollback,
+    feed: write,
+    reset,
+    scrollViewport: (delta: number) => {
+      offset = Math.min(7, offset + delta)
+    },
+  } as LibProbeSource)
+  expect(commands).toEqual([target])
+  expect(fromLibrary.pass).toBe(acceptCount)
+
+  commands.length = 0
+  reset()
+  const fromTmux = await probe.term!({
+    mux: "tmux",
+    rows: 24,
+    getScrollback: async () => getScrollback(),
+    queryCursorPosition: async () => ({ row: 1, col: 1 }),
+    input: {
+      injectKey: async (key: string) => {
+        if (key === "Prior") offset = 1
+        if (key === "q") reset()
+      },
+    },
+    write,
+  } as TermProbeSource)
+  expect(commands).toEqual(["\x1b]7207\x07", target])
+  expect(fromTmux.pass).toBe(acceptCount)
+  expect(offset).toBe(7)
+})
+
+it("does not send OSC 720 when the App cannot observe viewport movement", async () => {
+  const probe = extensionsProbes.find(({ id }) => id === "extensions.osc720-scroll-up")!
+  const writes: string[] = []
+  let cursorQueries = 0
+  const result = await probe.term!({
+    write: (text: string) => {
+      writes.push(text)
+    },
+    queryCursorPosition: async () => {
+      cursorQueries++
+      return { row: 1, col: 1 }
+    },
+  } as TermProbeSource)
+  expect(result.pass).toBe(false)
+  expect(writes).toEqual([])
+  expect(cursorQueries).toBe(0)
+})
 
 it("demotes only the selected mux pixel test while preserving query, library and own-frame boundaries", () => {
   const frame: ObservationFrame = { role: "target", ref: "own-pixels.png", capturedAt: 1, label: "Own pixels" }
@@ -102,16 +167,19 @@ it("demotes only the selected mux pixel test while preserving query, library and
 
 // #34274 (@cto a58ca2b5): a frame in the run is not enough. An app or mux style row stays decided only when the
 // screenshot decided it; a parser reply or cell state beside a frame leaves it PROBE TODO with the reply kept.
-it("keeps an app or mux style row decided only when a screenshot from the run decided it", () => {
+it.each([
+  ["sgr.italic", "Deciding observation"],
+  ["extensions.truecolor", "SGR 38;2;255;128;0 (semicolon form)"],
+])("requires a deciding screenshot for %s on apps and muxes", (featureId, reason) => {
   const ref = `sha256:${"e".repeat(64)}`
   const frame: ObservationFrame = { kind: "pixels", role: "target", ref, capturedAt: 1, label: "Owned target pixels" }
   for (const status of ["supported", "unsupported"] as const) {
     const decided = (assertionType: "screenshot" | "query_reply" | "buffer_state"): ProbeResult =>
       finalizeProbeResult({
-        featureId: "sgr.italic",
+        featureId,
         assertionType,
         attempt,
-        reason: "Deciding observation",
+        reason,
         screenshotRef: ref,
         tests: [{ id: "criterion", status, attempt, assertionRefs: [0] }],
       })
@@ -119,6 +187,7 @@ it("keeps an app or mux style row decided only when a screenshot from the run de
     for (const assertionType of ["query_reply", "buffer_state"] as const) {
       const recorded = decided(assertionType)
       for (const kind of ["term", "mux"] as const) {
+        expect(finalizeVisualResult({ ...recorded, screenshotRef: undefined }, { kind }, []).status).toBe("probe-todo")
         const result = finalizeVisualResult(recorded, { kind }, [frame])
         expect(result.status).toBe("probe-todo")
         expect(result.reason).toContain(
@@ -234,7 +303,7 @@ it("requires app and mux visual evidence while preserving library cell and non-S
             expect(result.tests[0]!.reason).toContain("declared, not confirmed sent")
           }
         }
-        if (featureId !== "modes.bracketed-paste" && featureId !== "extensions.truecolor" && pending && conclusive) {
+        if (featureId !== "modes.bracketed-paste" && pending && conclusive) {
           expect(result.status).toBe("probe-todo")
           expect(result.reason).toContain("visual effect not observed in this run")
           if (!colour) {
@@ -740,6 +809,25 @@ it("retains unusable cursor-style reply evidence without a pixel fallback", asyn
   expect(stored).not.toHaveProperty("replyFailureTestIds")
 })
 
+it.each([6, 2])("leaves App cursor shape open when DECRQSS alone reports %i", async (style) => {
+  const writes: string[] = []
+  const probe = ALL_PROBES.find((entry) => entry.id === "cursor.shape")!
+  const raw = `\x1bP1$r${style} q\x1b\\`
+  const callback = await probe.term!({
+    write: (text: string) => writes.push(text),
+    queryWithSentinelOutcome: async (sequence: string, pattern: RegExp) => {
+      expect(sequence).toBe("\x1bP$q q\x1b\\")
+      return { raw, rawBase64: btoa(raw), match: pattern.exec(raw), reason: "reply" }
+    },
+  } as unknown as TermProbeSource)
+  expect(writes).toEqual(["\x1b[6 q", "\x1b[0 q"])
+  expect(callback.pass).toBe(false)
+  const stored = record(callback, probe.id)
+  expect(stored.status).toBe("probe-todo")
+  expect(stored.reason).toContain(`DECRQSS reported cursor style ${style} after CSI 6 SP q`)
+  expect(stored.reason).toContain("no screenshot measured the cursor shape")
+})
+
 it("retains each query's own state when a failed query is followed by a matching cleanup reply", () => {
   const result = withReplyFailureEvidence("cursor.fixture", replyFailure("no parsable cursor position reply"), {
     producer: "TTY",
@@ -946,6 +1034,47 @@ it("keeps legacy absence distinct from malformed or newly completed collection e
     readCollectorAttempt({ "collector.collectionAttempt": JSON.stringify({ ids: [], result: "completed" }) }),
   ).toThrow("recorded start")
 })
+// #45070: an explicit list must say which cohort ids it omitted, and a stored run without a source is named.
+it("records a selection's source and the cohort ids an explicit list omits", () => {
+  const cohort = ["sgr.reset", "sgr.italic", "sgr.hidden"]
+  const fresh = () =>
+    initializeRunDraft({
+      runId: "provenance",
+      sourceRevision: "1".repeat(40),
+      source: { kind: "live" },
+      intendedSubject: { kind: "term", id: "alacritty" },
+      manifest: {
+        schemaVersion: 4,
+        probeHash: "provenance-suite",
+        adapterVersion: "3",
+        catalogIds: cohort,
+        probes: { term: cohort, lib: [], mux: [] },
+      },
+    })
+  const full = fresh()
+  recordCollectorSelection(full, cohort)
+  expect(readCollectorSelection(full.rawReplies)).toEqual({ ids: cohort, source: "cohort" })
+  expect(describeCollectorSelection(readCollectorSelection(full.rawReplies)!)).toBe("cohort, 3 ids")
+  const explicit = fresh()
+  recordCollectorSelection(explicit, ["sgr.reset", "sgr.italic"], cohort)
+  expect(readCollectorSelection(explicit.rawReplies)).toEqual({
+    ids: ["sgr.reset", "sgr.italic"],
+    source: "explicit",
+    cohortMissingIds: ["sgr.hidden"],
+  })
+  expect(describeCollectorSelection(readCollectorSelection(explicit.rawReplies)!)).toBe(
+    "explicit, 2 of 3, missing sgr.hidden",
+  )
+  // A run recorded before the source existed reads unknown, never an inferred cohort.
+  const legacy = { ...full.rawReplies }
+  delete legacy["collector.selectionSource"]
+  expect(readCollectorSelection(legacy)).toEqual({ ids: cohort, source: "unknown" })
+  expect(describeCollectorSelection(readCollectorSelection(legacy)!)).toMatch(/source unknown/)
+  // A malformed source is refused by name rather than guessed.
+  expect(() => readCollectorSelection({ ...full.rawReplies, "collector.selectionSource": "guess" })).toThrow(
+    "collector.selectionSource",
+  )
+})
 // Full-catalog drafts previously let a failed subset dispatch mark unscheduled capabilities failed.
 it("records collection failure only for delegated unfinished IDs", () => {
   const draft = initializeRunDraft({
@@ -1010,22 +1139,44 @@ const frames: ObservationFrame[] = [
     regionRectangle: { x: 0, y: 26, width: 10, height: 20 },
   },
 ]
-const record = (callback: ProbeCallbackResult) =>
+const record = (callback: ProbeCallbackResult, featureId = "sgr.bold") =>
   recordExecutedProbe({
-    featureId: "sgr.bold",
+    featureId,
     attempt,
-    rawReplyRef: "sgr.bold",
+    rawReplyRef: featureId,
     ...(callback.observation && {
-      observation: { ...callback.observation, featureId: "sgr.bold", rawReplyRef: "sgr.bold" },
+      observation: { ...callback.observation, featureId, rawReplyRef: featureId },
     }),
     tests: callback.tests,
     criterionBranch: callback.criterionBranch,
     assertions: (callback.assertions ?? []).map((assertion) => ({
       ...assertion,
-      featureId: "sgr.bold",
-      rawReplyRef: "sgr.bold",
+      featureId,
+      rawReplyRef: featureId,
     })),
   })
+
+it.each([
+  { name: "\x1bP0+r\x1b\\", color: "\x1b[?62c", status: "probe-todo" },
+  { name: "\x1bP0+r\x1b\\", color: "\x1bP1+r436f=323536\x1b\\", status: "supported" },
+  { name: "\x1b[?62c", color: "\x1b[?62c", status: "unsupported" },
+])("records XTGETTCAP name and color replies as $status", async ({ name, color, status }) => {
+  const probe = deviceProbes.find(({ id }) => id === "device.xtgettcap")!
+  const callback = await probe.term!({
+    queryWithSentinelOutcome: async (query: string, pattern: RegExp) => {
+      const raw = query.includes("544e") ? name : color
+      const match = pattern.exec(raw)
+      return {
+        raw,
+        rawBase64: btoa(raw),
+        match,
+        ...(match ? { reason: "reply" } : { reason: "sentinel", sentinel: { atMs: 1, graceMs: 20 } }),
+      }
+    },
+  } as unknown as TermProbeSource)
+  expect(JSON.parse(callback.response!)).toEqual([name, color])
+  expect(record(callback, probe.id).status).toBe(status)
+})
 
 // Existing callback tests checked statuses, but did not pass these native fallbacks through the
 // recorder. Removing their consumed observations must preserve the old persisted reason exactly.
@@ -1052,7 +1203,7 @@ it("preserves producer-specific native geometry refusal reasons without appendin
       "extensions.truecolor: SGR 38;2;255;128;0 (semicolon form); SGR 38;2;17;97;201 (semicolon form) is the secondary contrasting library sample; SGR was consumed; RGB cell color was not measured",
       2,
     ],
-    ["extensions.osc720-scroll-up", "Cursor answered; scrollback viewport was not measured", 2],
+    ["extensions.osc720-scroll-up", "Scrollback viewport was not measured", 2],
     ["extensions.osc8", "Cursor movement cannot verify OSC 8 link metadata or click behavior", 2],
     ...["xtpushsgr", "xtpopsgr", "xtsave", "xtrestore", "xtpushcolors", "xtpopcolors"].map(
       (name) => [`modes.${name}`, "Cursor responsiveness does not measure saved/restored state", 2] as const,
@@ -1775,6 +1926,8 @@ it.each([
   })
   expect(graded.status).toBe("probe-todo")
   expect(graded.harnessOutcome).toBeUndefined()
+  // #45070: the refusal is typed at its source, so the projection carries the older verdict without reading text.
+  expect(graded.hostGap).toBe("pointer-not-qualified")
   expect(graded.tests?.every((test) => test.status === "probe-todo")).toBe(true)
   expect(graded.tests?.[0]?.reason).toContain("pointer route not yet qualified for this context (#30723)")
   expect(graded.tests?.[0]?.reason).toContain(message)
@@ -1884,3 +2037,60 @@ it.each(["extensions.osc2-title", "extensions.osc0-icon-title", "extensions.osc7
     expect(callback.tests).toEqual([{ id: "criterion", status: "probe-todo", reason }])
   },
 )
+
+// The committed content/ tree publishes every recorded string, so a collector's own paths never leave the host (#30568).
+it("redacts a person's host paths from a recorded reason, keeping the runner account", () => {
+  const draft = initializeRunDraft({
+    runId: "host-path-redaction",
+    sourceRevision: "1".repeat(40),
+    source: { kind: "live" },
+    intendedSubject: { kind: "term", id: "terminal-app" },
+    manifest: {
+      schemaVersion: 4,
+      probeHash: "host-path-suite",
+      adapterVersion: "3",
+      catalogIds: ["input.xtest-click"],
+      probes: { term: ["input.xtest-click"], lib: [], mux: [] },
+    },
+  })
+  const attempt = { scope: "probe" as const, startedAt: "2026-12-13T00:00:00.000Z" }
+  const reason = "Capture command /Users/alice/Library/x failed; kept /Users/runner/Library/y and /hh/var/z"
+  draft.subject = {
+    kind: "term",
+    id: "terminal-app",
+    version: "2.15",
+    os: "macos",
+    osVersion: null,
+    outerTerminal: null,
+    mux: null,
+    config: null,
+    permissions: null,
+  }
+  draft.identity = "unverified"
+  draft.measuredAt = attempt.startedAt
+  draft.origin = { kind: "collector" }
+  draft.results = [
+    {
+      featureId: "input.xtest-click",
+      status: "unsupported",
+      attempt,
+      reason,
+      tests: [{ id: "criterion", status: "unsupported", attempt, reason }],
+    },
+  ] as Parameters<typeof finalizeCollectedDraft>[0]["results"]
+  const ownership = JSON.stringify({ muxAttachment: { chain: [{ executablePath: "/Users/alice/.bun/bin/bun" }] } })
+  draft.rawReplies["collector.terminalOwnership"] = ownership
+  draft.rawReplies["input.xtest-click.callLog"] = "helper /Users/alice/Library/x failed"
+  const captured = finalizeCollectedDraft(draft)
+  expect(captured.results[0]!.reason).toContain("Capture command ~/Library/x failed")
+  expect(captured.results[0]!.reason).toContain("/Users/runner/Library/y")
+  expect(captured.results[0]!.reason).toContain("./var/z")
+  expect(captured.rawReplies["input.xtest-click.callLog"]).toBe("helper ~/Library/x failed")
+  // Custody replies are relativized like every other recorded string, and the parsers admit the `~` form, so
+  // no reply is exempt and no host path leaks (#44970).
+  expect(captured.rawReplies["collector.terminalOwnership"]).toBe(
+    JSON.stringify({ muxAttachment: { chain: [{ executablePath: "~/.bun/bin/bun" }] } }),
+  )
+  // Two host paths in reason (stored on row + test = 4), one in callLog and one in the custody reply = 6.
+  expect(captured.rawReplies["collector.hostPathsRedacted"]).toBe("6")
+})
