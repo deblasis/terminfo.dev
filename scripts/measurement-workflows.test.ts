@@ -1893,8 +1893,10 @@ test.each([
   const end = lines.indexOf("done", start)
   expect(end, "the waiter loop closes").toBeGreaterThan(start)
   const snippet = "set -euo pipefail\nOUT=\"$1\"\nAPP_ID=wintty\n" + lines.slice(start, end + 1).join("\n") + "\n"
-  // A snippet that does not parse exits non-zero too, and would pass for a refusal it never made.
-  const parsed = spawnSync("/bin/bash", ["-n", snippet], { encoding: "utf8" })
+  // A snippet that does not parse exits non-zero too, and would pass for a refusal it never made. `bash -n`
+  // reads a FILE argument, not a string (given the snippet as an argument it opens a file of that name and
+  // exits 127), so the script goes on stdin.
+  const parsed = spawnSync("/bin/bash", ["-n"], { input: snippet, encoding: "utf8" })
   expect(parsed.status, `the extracted waiter must parse:\n${parsed.stderr}`).toBe(0)
   const directory = mkdtempSync(join(tmpdir(), "hosted-windows-waiter-"))
   try {
