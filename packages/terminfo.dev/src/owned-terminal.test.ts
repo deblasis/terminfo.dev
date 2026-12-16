@@ -5,13 +5,18 @@
  * @testonly none
  */
 import { expect, test } from "vitest"
-import { ALACRITTY_0_17_VIEWPORT_ROUTE, LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE } from "@terminfo/probe-defs"
+import {
+  ALACRITTY_0_17_VIEWPORT_ROUTE,
+  LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
+  WINTTY_WINDOWS_VIEWPORT_ROUTE,
+} from "@terminfo/probe-defs"
 import {
   createOwnedTerminal,
   gatedPrivateWrite,
   linuxViewportKeys,
   parseProcessOwnerAssertion,
   parseTerminalAppOwner,
+  windowsViewportKeys,
 } from "./owned-terminal.ts"
 import { withRunSignal } from "./tty.ts"
 
@@ -226,6 +231,35 @@ test("Linux Alacritty 0.17.0 gets its own XTEST route only on its own unmultiple
   ] as const) {
     expect(linuxViewportKeys({ ...qualified, [change]: value }), `${change}=${String(value)}`).toBeUndefined()
   }
+})
+
+// Hosted Windows Wintty: its own default bindings (fork Config.zig:8974-8993, the windows block) pressed through
+// the app's test seam (`terminal-key`). Decided from the qualified subject alone, before any input install.
+test("Windows Wintty gets its default viewport bindings only on its own unmultiplexed launch", () => {
+  const run = "a".repeat(32)
+  const qualified = {
+    appId: "wintty",
+    platform: "windows",
+    runId: run,
+    expectedLaunchRunId: run,
+    multiplexed: false,
+  }
+  expect(windowsViewportKeys(qualified)?.viewportKeys).toEqual({
+    route: WINTTY_WINDOWS_VIEWPORT_ROUTE,
+    keys: { pageUp: "shift+Page_Up", pageDown: "shift+Page_Down", top: "ctrl+shift+Home", bottom: "ctrl+shift+End" },
+  })
+  for (const [change, value] of [
+    ["appId", "alacritty"],
+    ["appId", undefined],
+    ["platform", "linux"],
+    ["platform", "darwin"],
+    ["runId", "b".repeat(32)],
+    ["runId", undefined],
+    ["multiplexed", true],
+  ] as const) {
+    expect(windowsViewportKeys({ ...qualified, [change]: value }), `${change}=${String(value)}`).toBeUndefined()
+  }
+  expect(windowsViewportKeys({ ...qualified, runId: "", expectedLaunchRunId: "" }), "empty launch id").toBeUndefined()
 })
 
 // @failure Linux Ghostty 1.4.0 gets the default-binding XTEST route back: its key presses leave the overlay scrollbar

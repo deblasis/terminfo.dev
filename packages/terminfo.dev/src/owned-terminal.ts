@@ -80,6 +80,7 @@ import {
   ALACRITTY_0_17_VIEWPORT_ROUTE,
   GHOSTTY_1_4_VIEWPORT_ROUTE,
   LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
+  WINTTY_WINDOWS_VIEWPORT_ROUTE,
   XTERM_411_VIEWPORT_ROUTE,
   ScrollbackReadingUnavailable,
   type InputFixture,
@@ -836,6 +837,40 @@ export function linuxViewportKeys(subject: {
   // bottom-right corner (its overlay scrollbar), so the next calibration renewal refused the grid and every probe
   // after it (runs 2026-11-21T00-21-49Z and 00-34-20Z). A route returns only once that renewal is proven clean.
   return undefined
+}
+
+/**
+ * Hosted Windows Wintty's viewport steps: the fork's own defaults in its Windows keybind block
+ * (src/config/Config.zig:8974-8993 at 55ec9e8be3: scroll_to_top on ctrl+shift+Home, scroll_to_bottom on
+ * ctrl+shift+End, scroll_page_up on shift+Page_Up, scroll_page_down on shift+Page_Down), pressed through the
+ * app's test seam (`terminal-key`). Source, not a delivery proof: the held reader presses bottom and refuses
+ * when the frame does not come back. Decided from the qualified subject alone, before any input install, so a
+ * run without the seam keeps the route with its refusal instead of losing it.
+ */
+export const WINTTY_WINDOWS_VIEWPORT_KEYS: Readonly<Record<ViewportStep, string>> = Object.freeze({
+  pageUp: "shift+Page_Up",
+  pageDown: "shift+Page_Down",
+  top: "ctrl+shift+Home",
+  bottom: "ctrl+shift+End",
+})
+
+export function windowsViewportKeys(subject: {
+  readonly appId: string | undefined
+  readonly platform: string
+  readonly runId: string | undefined
+  readonly expectedLaunchRunId: string
+  readonly multiplexed: boolean
+}): { viewportKeys: NonNullable<OwnedTerminal["viewportKeys"]> } | undefined {
+  if (
+    subject.platform !== "windows" ||
+    subject.appId !== "wintty" ||
+    !subject.expectedLaunchRunId ||
+    subject.runId !== subject.expectedLaunchRunId ||
+    subject.multiplexed
+  ) {
+    return undefined
+  }
+  return { viewportKeys: { route: WINTTY_WINDOWS_VIEWPORT_ROUTE, keys: WINTTY_WINDOWS_VIEWPORT_KEYS } }
 }
 
 /**
@@ -2932,6 +2967,15 @@ export async function createOwnedTerminal(options: {
         appId: ownedAppId,
         platform: binding.platform,
         targetVersion: process.env.TERMINFO_TARGET_VERSION,
+        runId: process.env.TERMINFO_RUN_ID,
+        expectedLaunchRunId,
+        multiplexed: muxAttachmentProof !== undefined,
+      }),
+      // Hosted Windows Wintty: its own default bindings through the seam's terminal-key (no launcher variable:
+      // the app id comes from the hosted Windows app table / the owned launch, resolved as hostedAppId above).
+      ...windowsViewportKeys({
+        appId: hostedAppId,
+        platform: binding.platform,
         runId: process.env.TERMINFO_RUN_ID,
         expectedLaunchRunId,
         multiplexed: muxAttachmentProof !== undefined,

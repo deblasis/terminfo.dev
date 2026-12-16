@@ -2134,6 +2134,18 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
             input = createInjectedInput(createSeamInputMechanism({ token }), "test seam")
           }
         }
+        // 34632: the Windows Wintty viewport route is its default bindings through the seam's terminal-key.
+        // Decided from the subject before input install, so a run without the seam keeps the route with its
+        // refusal and every press names the missing apparatus instead of falling back to no route.
+        const viewportKeys = ownedTerminal.viewportKeys
+        if (viewportKeys) {
+          viewportScroll = viewportScrollRoute(
+            viewportKeys,
+            input === undefined
+              ? { refusal: "the Wintty test seam input was not installed for this run" }
+              : { input },
+          )
+        }
       }
       clipboard = ownedTerminal?.clipboard
       attachment = ownedTerminal?.muxAttachmentProof
