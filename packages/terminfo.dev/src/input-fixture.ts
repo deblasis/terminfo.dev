@@ -45,6 +45,16 @@ export interface InputMechanism {
   press(button: InputButton): Promise<void>
   release(button: InputButton): Promise<void>
   key(keys: string): Promise<void>
+  /**
+   * Move focus away from the terminal and back, and name the three rungs of the witness. On a
+   * mechanism that drives the app's own handlers the away state is an app focus change, not a
+   * second OS window: the probe only needs the terminal to see the focus leave and return.
+   */
+  focusRoundTrip?(work?: (readFocus: () => Promise<string>) => Promise<void>): Promise<{
+    ownedWindowId: string
+    helperWindowId: string
+    focusedWindowIds: [string, string, string]
+  }>
 }
 
 /**
@@ -77,6 +87,9 @@ export function createInjectedInput(mechanism: InputMechanism, label: string): I
 
   return {
     mechanism: label,
+    ...(mechanism.focusRoundTrip === undefined
+      ? {}
+      : { focusRoundTrip: mechanism.focusRoundTrip.bind(mechanism) }),
     async injectKey(keys: string) {
       if (keys.length === 0) throw new Error(`${label} key injection requires a nonempty keysym`)
       await mechanism.focus()

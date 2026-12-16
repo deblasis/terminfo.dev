@@ -11,6 +11,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, test } from "vitest"
 import { createSeamInputMechanism, SeamInputRefused, seamTokenFromEnvironment } from "./windows-seam-input.ts"
+import { createInjectedInput } from "./input-fixture.ts"
 
 const TOKEN = "0123456789abcdef0123456789abcdef"
 
@@ -206,5 +207,50 @@ test.skipIf(bunExecPath() === undefined)("the seam pipe does not keep the collec
     clearTimeout(timer)
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
+})
+
+test("focusRoundTrip sends focus away before the work and back after, and returns the witness", async () => {
+  const pipe = new FakePipe()
+  const seam = mechanism(pipe)
+  let linesAtWork: number[] = []
+  let sawWhileAway: string | undefined
+  const witness = await seam.focusRoundTrip!(async (readFocus) => {
+    linesAtWork.push(pipe.lines.length)
+    sawWhileAway = await readFocus()
+  })
+  expect(pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([
+    { op: "surface-focus", focused: false },
+    { op: "surface-focus", focused: true },
+  ])
+  // The away state is on the wire before the work starts; the restore lands after it.
+  expect(linesAtWork).toEqual([1])
+  expect(sawWhileAway).toBe(witness.helperWindowId)
+  expect(witness.helperWindowId).not.toBe(witness.ownedWindowId)
+  expect(witness.focusedWindowIds).toEqual([witness.ownedWindowId, witness.helperWindowId, witness.ownedWindowId])
+})
+
+test("focusRoundTrip restores focus when the work throws", async () => {
+  const pipe = new FakePipe()
+  const seam = mechanism(pipe)
+  await expect(seam.focusRoundTrip!(() => Promise.reject(new Error("work failed")))).rejects.toThrow("work failed")
+  expect(pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([
+    { op: "surface-focus", focused: false },
+    { op: "surface-focus", focused: true },
+  ])
+})
+
+test("createInjectedInput keeps the seam's focusRoundTrip; a mechanism without one exposes none", () => {
+  const seam = createInjectedInput(mechanism(new FakePipe()), "test seam")
+  expect(typeof seam.focusRoundTrip).toBe("function")
+  const bare = {
+    focus: async () => {},
+    geometry: async () => ({ x: 0, y: 0, width: 1, height: 1 }),
+    moveTo: async () => {},
+    click: async () => {},
+    press: async () => {},
+    release: async () => {},
+    key: async () => {},
+  }
+  expect(createInjectedInput(bare, "XTEST").focusRoundTrip).toBeUndefined()
 })
 

@@ -157,6 +157,24 @@ export function createSeamInputMechanism(options: SeamInputOptions): InputMechan
     async focus() {
       await ready()
     },
+    // Focus leaves through the app's own focus-state handler and comes back, so the terminal's
+    // focus-reporting mode sees a real change. The seam has no second OS window: the helper rung
+    // is the away state the terminal answers CSI O for, then CSI I on the return.
+    async focusRoundTrip(work?: (readFocus: () => Promise<string>) => Promise<void>) {
+      const ownedWindowId = "seam:terminal"
+      const helperWindowId = "seam:away"
+      await sequence(() => requestNow("surface-focus", { focused: false }))
+      try {
+        await work?.(async () => helperWindowId)
+      } finally {
+        await sequence(() => requestNow("surface-focus", { focused: true }))
+      }
+      return {
+        ownedWindowId,
+        helperWindowId,
+        focusedWindowIds: [ownedWindowId, helperWindowId, ownedWindowId] as [string, string, string],
+      }
+    },
     // The seam places the pointer at the active pane's centre and ignores requested coordinates, so
     // the frame only has to admit the points the adapter bounds-checks.
     async geometry(): Promise<OwnedFrame> {
