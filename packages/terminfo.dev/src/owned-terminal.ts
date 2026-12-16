@@ -53,6 +53,7 @@ import {
   type TerminalBusReading,
 } from "./terminal-environment.ts"
 import { createDarwinClipboardAdapter } from "./darwin-clipboard.ts"
+import { createWindowsClipboardAdapter } from "./windows-clipboard.ts"
 import {
   clipboardReadDefault,
   createLinuxClipboardAdapter,
@@ -2286,6 +2287,23 @@ export async function createOwnedTerminal(options: {
           process.platform === "darwin"
             ? Promise.resolve()
             : Promise.reject(new Error("Darwin pasteboard read left Darwin")),
+      })
+    } else if (windowsHosted && hostedWindowsApp?.id === "wintty") {
+      // The hosted Windows arm's disposable runner: a fresh github-hosted-runner clipboard holds
+      // nothing worth preserving, so the sentinel path is the whole fixture. Default profile: the
+      // fork's clipboard-read default is ask, so OSC 52 read rows stay gated (as on a Linux
+      // default-profile run) and only OSC 52 write and the App's default paste action are routed.
+      clipboard = await createWindowsClipboardAdapter({
+        appId: hostedWindowsApp.id,
+        disposableHost: { receiptKind: "github-hosted-runner" },
+        assertOwned: () =>
+          process.platform === "win32"
+            ? Promise.resolve()
+            : Promise.reject(new Error("Windows clipboard read left Windows")),
+        readDefault: {
+          posture: "ask",
+          source: 'wintty fork (ghostty) src/config/Config.zig:2584: "clipboard-read": ClipboardAccess = .ask',
+        },
       })
     }
     if (!clipboard && binding.platform === "darwin" && terminalApp) {

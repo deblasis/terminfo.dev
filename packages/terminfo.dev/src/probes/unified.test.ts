@@ -4890,7 +4890,7 @@ const defaultClipboardCases: Array<{
   attachedMux?: "tmux" | "screen"
   refuseWrite?: boolean
   nullMode2004?: boolean
-  pasteboard?: "darwin"
+  pasteboard?: "darwin" | "windows"
   /** The app the recorded pasteboard belongs to; defaults to the subject's own id. */
   pasteboardApp?: string
   /** The declined row must name these, instead of claiming the run had no fixture (#31741). */
@@ -5066,6 +5066,49 @@ const defaultClipboardCases: Array<{
     pasteboard: "darwin" as const,
     pasteboardApp: "cmux",
     expectRefusalNames: ["belongs to", "cmux", "not to the run subject", "iterm2"],
+    eligible: false,
+  },
+  {
+    name: "hosted windows OSC52 write under the producer's os spelling",
+    featureId: "extensions.osc52-write",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: true,
+  },
+  {
+    name: "hosted windows default paste through the seam's Ctrl+Shift+V",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: true,
+  },
+  {
+    name: "hosted windows bracketed-paste decides by the disposable paste effect read",
+    featureId: "modes.bracketed-paste",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: true,
+  },
+  {
+    name: "hosted windows default OSC52 read stays gated (clipboard-read asks by default)",
+    featureId: "extensions.osc52-read",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: false,
+  },
+  {
+    name: "hosted windows default OSC52 roundtrip stays gated (clipboard-read asks by default)",
+    featureId: "extensions.osc52-clipboard",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: false,
+  },
+  {
+    name: "hosted windows clipboard recorded for another app",
+    featureId: "extensions.osc52-write",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    pasteboardApp: "alacritty",
+    expectRefusalNames: ["belongs to", "alacritty", "not to the run subject", "wintty"],
     eligible: false,
   },
   { name: "targetless receipt", targetless: true, eligible: false },

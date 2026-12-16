@@ -590,6 +590,15 @@ function clipboardGateRefusal(
       return `this run's Darwin pasteboard is bound to ${JSON.stringify(subject.id)} but the subject is a ${subject.kind}, and only an owned app takes a direct pasteboard route`
     }
   }
+  if (clipboard.pasteboard === "windows") {
+    const app = clipboard.pasteboardApp
+    if (app !== subject.id) {
+      return `this run's Windows clipboard belongs to ${app === undefined ? "no recorded app" : JSON.stringify(app)}, not to the run subject ${JSON.stringify(subject.id)}`
+    }
+    if (subject.kind !== "term" || subject.os !== "windows") {
+      return `this run's Windows clipboard is bound to ${JSON.stringify(subject.id)} but the subject is a ${subject.os} ${subject.kind}, and only an owned Windows app takes a direct clipboard route`
+    }
+  }
   return `this run's clipboard fixture (${JSON.stringify(clipboard.profile)} profile${clipboard.muxAttachmentProof ? `, mux ${clipboard.muxAttachmentProof.mux}` : ""}) does not admit this subject`
 }
 
@@ -628,6 +637,20 @@ const LINUX_PASTE_ROUTES: Readonly<Record<string, PasteRoute>> = {
     key: "shift+Insert",
     binding:
       "xterm 411 (xterm-411.tgz SHA256 969be283): charproc.c:15024, in VTInitTranslations, binds Shift<KeyPress>Insert to insert-selection(SELECT, CUT_BUFFER0); SELECT is PRIMARY under the default selectToClipboard false (xterm.man:5458)",
+  },
+}
+
+/**
+ * Windows Apps whose default paste action is reviewed. The hosted Windows arm has no OS key
+ * injection; the Wintty test seam delivers the chord to libghostty's own keybinding handler
+ * (`terminal-key`), so the key is the app's documented default binding.
+ */
+const WINDOWS_PASTE_ROUTES: Readonly<Record<string, PasteRoute>> = {
+  wintty: {
+    selection: "clipboard",
+    key: "ctrl+shift+v",
+    binding:
+      "wintty 1.0.0+55ec9e8be3 (ghostty fork): src/config/Config.zig:8497-8513 binds ctrl+shift+v (non-Darwin mods) to paste_from_clipboard with performable=true; src/Surface.zig:6893 performs it as a .paste clipboard request",
   },
 }
 
@@ -1597,12 +1620,22 @@ async function runProbeBatchInRun(
       options.subject.os === "macos" &&
       clipboard.pasteboardApp === options.subject.id &&
       !clipboard.muxAttachmentProof
+    const isDirectWindowsApp =
+      clipboard?.pasteboard === "windows" &&
+      options.subject?.kind === "term" &&
+      options.subject.os === "windows" &&
+      clipboard.pasteboardApp === options.subject.id &&
+      !clipboard.muxAttachmentProof
+    const windowsPasteRoute =
+      isDirectWindowsApp && PASTE_PROBE_IDS.has(probe.id) ? WINDOWS_PASTE_ROUTES[options.subject?.id ?? ""] : undefined
     if (
       clipboard &&
       verify &&
       (clipboard.profile !== "default" ||
         (isDirectLinuxApp && probe.id === "extensions.osc52-write") ||
         (directLinuxPasteRoute && probe.id === "extensions.clipboard-paste") ||
+        (isDirectWindowsApp && probe.id === "extensions.osc52-write") ||
+        (windowsPasteRoute && (probe.id === "extensions.clipboard-paste" || probe.id === "modes.bracketed-paste")) ||
         (isDirectDarwinApp &&
           (probe.id === "extensions.osc52-write" ||
             probe.id === "extensions.osc52-read" ||
@@ -1627,7 +1660,9 @@ async function runProbeBatchInRun(
           ? undefined
           : isVerifiedLinuxMux
             ? LINUX_PASTE_ROUTES.kitty
-            : LINUX_PASTE_ROUTES[options.subject?.id ?? ""]
+            : clipboard.pasteboard === "windows"
+              ? WINDOWS_PASTE_ROUTES[options.subject?.id ?? ""]
+              : LINUX_PASTE_ROUTES[options.subject?.id ?? ""]
       const missingPrimary = (): Promise<never> =>
         Promise.reject(new Error("Owned PRIMARY selection is absent from this run's clipboard receipt"))
       const transaction: typeof clipboard.withClipboardFixture =
