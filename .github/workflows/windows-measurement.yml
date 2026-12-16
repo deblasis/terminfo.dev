@@ -531,6 +531,15 @@ jobs:
               status="$(cat "$OUT/collector-exit" | tr -d '\r\n ')"
               test "$status" = 0 || { echo "$APP_ID collector failed ($status); see collector.log artifact" >&2; exit 1; }
               test -s "$OUT/run.json" || { echo "$APP_ID collector returned no run.json" >&2; exit 1; }
+              # serve.ts catches a refused Wintty pixel capture on purpose, to keep the text route, so the
+              # collector exits 0 with a run.json either way. Such a run measured 130 supported against 185
+              # (49680165943: a WinttySplash window was still visible when the capture owner enumerated, so it
+              # found 2 candidates where it requires 1). Refuse it by the collector's own wording rather than
+              # upload it as a measurement; the always-run upload below still keeps collector.log as evidence.
+              if [[ "$APP_ID" == wintty ]] && grep -q 'the pixel capture was refused' "$OUT/collector.log"; then
+                echo "wintty pixel capture was refused: this run has no pixel route and is not a measurement; see collector.log artifact" >&2
+                exit 1
+              fi
               exit 0
             fi
             sleep 1

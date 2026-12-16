@@ -1855,6 +1855,70 @@ test.each(["null", '["cursor-position","device-attributes"]'])(
   },
 )
 
+// serve.ts catches a refused Wintty pixel capture on purpose, so the text route survives it and the collector
+// still exits 0 with a run.json. Hosted run 49680165943 read 130 supported that way (a WinttySplash window was
+// still visible when the capture owner enumerated, so it found 2 candidates where it requires 1) and the
+// workflow's conclusion was success. The waiter must refuse such a run instead of uploading it as a measurement.
+test.each([
+  {
+    label: "a refused pixel capture beside collector exit 0 and a run.json",
+    log: "wintty: the pixel capture was refused, so pixel probes keep their no-capture branch: Windows capture requires one\n",
+    exit: "0",
+    runJson: '{"results":[]}',
+    passes: false,
+  },
+  {
+    label: "an installed capture",
+    log: "Windows capture installed: hwnd=0x601d0 client=752x511 dpi=96 stdoutIsTTY=true conoutMode=0x7->0x7\n",
+    exit: "0",
+    runJson: '{"results":[]}',
+    passes: true,
+  },
+  {
+    label: "a collector that exited non-zero",
+    log: "Windows capture installed: hwnd=0x601d0 client=752x511 dpi=96 stdoutIsTTY=true conoutMode=0x7->0x7\n",
+    exit: "1",
+    runJson: '{"results":[]}',
+    passes: false,
+  },
+])("the Windows collect waiter refuses $label", ({ log, exit, runJson, passes }) => {
+  const workflow = parse(readFileSync(join(root, ".github/workflows/windows-measurement.yml"), "utf8"))
+  const collect = workflow.jobs["measure-windows"].steps.find((step: { id?: string }) => step.id === "collect")
+    .run as string
+  // The whole waiter loop, its `for` line through the first `done` after it, exactly as the job runs it. With
+  // `collector-exit` already present it decides on its first iteration, so no sleep is ever reached.
+  const lines = collect.split("\n")
+  const start = lines.findIndex((line: string) => line === "for attempt in {1..1200}; do")
+  expect(start, "the Windows collect step's waiter loop exists").toBeGreaterThan(-1)
+  const end = lines.indexOf("done", start)
+  expect(end, "the waiter loop closes").toBeGreaterThan(start)
+  const snippet = "set -euo pipefail\nOUT=\"$1\"\nAPP_ID=wintty\n" + lines.slice(start, end + 1).join("\n") + "\n"
+  // A snippet that does not parse exits non-zero too, and would pass for a refusal it never made.
+  const parsed = spawnSync("/bin/bash", ["-n", snippet], { encoding: "utf8" })
+  expect(parsed.status, `the extracted waiter must parse:\n${parsed.stderr}`).toBe(0)
+  const directory = mkdtempSync(join(tmpdir(), "hosted-windows-waiter-"))
+  try {
+    const out = join(directory, "out")
+    mkdirSync(out)
+    writeFileSync(join(out, "collector-exit"), exit)
+    writeFileSync(join(out, "run.json"), runJson)
+    writeFileSync(join(out, "collector.log"), log)
+    const result = spawnSync("/bin/bash", ["-c", snippet, "snippet", out], { encoding: "utf8" })
+    // `null` is a process that never ran (no /bin/bash); it is not a refusal.
+    expect(result.status, `bash must run the waiter:\n${result.stderr ?? ""}`).not.toBe(null)
+    if (passes) {
+      expect(result.status, result.stderr).toBe(0)
+    } else {
+      expect(result.status, "the waiter must refuse this run").not.toBe(0)
+      // A refusal names its cause on stderr; a parse error or a missing file does not count.
+      expect(result.stderr).not.toMatch(/syntax error|No such file/)
+      expect(result.stderr).toMatch(exit === "0" ? /pixel capture/i : /collector failed/)
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 // serve.ts passes `process.env.TERMINFO_RUN_ID ?? ""` into createOwnedTerminal, which rejects anything
 // that is not 32 lowercase hex; the run id exists only after the receipt is emitted, so the workflow must
 // read it inside the launched command — after the collector-ready wait and before the collector call.
