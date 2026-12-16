@@ -9793,6 +9793,57 @@ describe("34961: the rendered hold runs on the collector's own probe source", ()
   )
 })
 
+/**
+ * @failure The hosted Wintty run 49856386989 graded scrollback.alt-screen probe-invalid with "accessed undeclared or
+ *   unavailable terminal geometry" and an EMPTY raw reply: no writes, no queries. The App callback reads ctx.rows and
+ *   ctx.cols (the counts that decide the row) while its declaration sets no termNeedsGeometry, so the collector's own
+ *   source refuses before the probe reaches the terminal. Same class as 34961: a probe must declare the geometry it
+ *   reads. This is upstream's declaration, unchanged by our sync.
+ * @level l1
+ * @consumer scrollback.alt-screen App callback through the collector's own createTermProbeSource.
+ * @testonly none
+ */
+describe("scrollback.alt-screen declares the geometry its App callback reads", () => {
+  const definition = () => {
+    const probe = ALL_PROBES.find((item) => item.id === "scrollback.alt-screen")
+    if (!probe?.term) throw new Error("missing scrollback.alt-screen term callback")
+    return probe
+  }
+
+  it("reads ctx.rows / ctx.cols through the collector's source once the host measures a grid", async () => {
+    // The guard refuses two different things with one message: geometry a probe never declared, and geometry a
+    // declared probe was not given. This row is about the FIRST. Give the probe a measured grid, as the hosted
+    // arm does, and require that reading the grid is no longer a declaration fault. Drop termNeedsGeometry from
+    // the declaration and the same read throws, which is the defect seen in hosted run 49856386989.
+    const source = createTermProbeSource({
+      probe: definition(),
+      geometry: { rows: 24, cols: 80 },
+      utf8Decoding: async () => {
+        throw new Error("not read by this row")
+      },
+    })
+    expect(() => source.rows).not.toThrow()
+    expect(() => source.cols).not.toThrow()
+    expect(source.rows).toBe(24)
+    expect(source.cols).toBe(80)
+  })
+
+  it("still refuses a probe that reads geometry it never declared", () => {
+    // The discriminating half: the same read, on the same row, with the declaration removed. If this passes
+    // without the flag, the test above proves nothing about the flag.
+    const probe = definition()
+    const undeclared = { ...probe, termNeedsGeometry: undefined } as typeof probe
+    const source = createTermProbeSource({
+      probe: undeclared,
+      geometry: { rows: 24, cols: 80 },
+      utf8Decoding: async () => {
+        throw new Error("not read by this row")
+      },
+    })
+    expect(() => source.rows).toThrow(/accessed undeclared or unavailable terminal geometry/)
+  })
+})
+
 describe("iTerm2 Allow Terminal-Initiated Display modal prompt reason (#37678)", () => {
   it("names the default-config iTerm2 3.7.9 prompt and evidence when modal background dims on extensions.iterm2-images", async () => {
     verifiedBatchFixture()
