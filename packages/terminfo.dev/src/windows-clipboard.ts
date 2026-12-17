@@ -1,9 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import {
-  createClipboardTransaction,
-  type ClipboardTraceEvent,
-  type LinuxClipboardAdapter,
-} from "./linux-clipboard.ts"
+import { createClipboardTransaction, type ClipboardTraceEvent, type LinuxClipboardAdapter } from "./linux-clipboard.ts"
 
 /** The OS pasteboard operations the Windows clipboard fixture drives; injectable for tests. */
 export interface WindowsClipboardOs {
@@ -211,7 +207,9 @@ export function loadWindowsClipboardOs(): WindowsClipboardOs {
           kernel32.GlobalUnlock(raw(allocated))
         }
         if (user32.SetClipboardData(raw(CF_UNICODETEXT), raw(allocated)) === 0) {
-          throw new Error(`Windows clipboard: SetClipboardData failed (GetLastError ${String(kernel32.GetLastError())})`)
+          throw new Error(
+            `Windows clipboard: SetClipboardData failed (GetLastError ${String(kernel32.GetLastError())})`,
+          )
         }
         // The system owns the global memory once SetClipboardData accepts it.
         allocated = 0
@@ -249,6 +247,18 @@ export interface WindowsClipboardAdapterInput {
   /** The app's pinned clipboard-read default for this run's version. */
   readonly readDefault?: { readonly posture: "ask" | "deny" | "absent"; readonly source: string }
   readonly readDefaultRefusal?: string
+  /**
+   * Arms the terminal's one-shot clipboard-read grant through the owned test seam. Its presence opts the
+   * adapter into an ALLOW profile, so a granted reading is never presented as the app's shipped default
+   * (which asks). Absent: default profile, nothing is armed.
+   */
+  readonly grantRead?: () => Promise<void>
+  /**
+   * Arms the terminal's one-shot clipboard-read grant through the owned test seam. Present only when the
+   * run drives a Wintty seam that can answer the prompt; the adapter is then an ALLOW profile, so the
+   * reading is never presented as the app's shipped default (which asks).
+   */
+  readonly grantRead?: () => Promise<void>
 }
 
 export async function createWindowsClipboardAdapter(
@@ -265,6 +275,14 @@ export async function createWindowsClipboardAdapter(
   await input.assertOwned()
   await os.writeText(sentinel)
   const baseline = sentinel
+  const granted = input.grantRead !== undefined
+  const profile = granted ? "allow" : "default"
+  const permissions = granted
+    ? "clipboard: read=allow (seam grant, one OSC 52 read, not remembered),write=allow; OSC52: write=run,read=run"
+    : "clipboard: read=ask,write=allow; OSC52: write=run,read=not-run"
+  const readProfile = granted
+    ? { profile, setting: "seam:clipboard-answer (one OSC 52 read, Allow, not remembered)" }
+    : undefined
   const traceEvent = (trace: (event: ClipboardTraceEvent) => void, kind: ClipboardTraceEvent["kind"], text: string) => {
     // Length only: a digest of foreign text is a guessable fingerprint, so no sha256 is recorded.
     trace({ kind, at: new Date().toISOString(), length: text.length })
@@ -290,6 +308,7 @@ export async function createWindowsClipboardAdapter(
       foreignReadDigest: "omit",
       ...(input.readDefault && { readDefault: input.readDefault }),
       ...(input.readDefaultRefusal && { readDefaultRefusal: input.readDefaultRefusal }),
+      ...(readProfile && { readProfile }),
     },
   )
   const withClipboardFixture: LinuxClipboardAdapter["withClipboardFixture"] = async (work, trace, verify) => {
@@ -302,11 +321,11 @@ export async function createWindowsClipboardAdapter(
         "that are not it, so no clipboard grade under this configuration can be trusted"
       return { pass: false, note: reason, tests: [{ id: "criterion", status: "probe-invalid" as const, reason }] }
     }
+    if (granted) await input.grantRead!()
     return transaction(work, trace, verify)
   }
-  const permissions = "clipboard: read=ask,write=allow; OSC52: write=run,read=not-run"
   return {
-    profile: "default",
+    profile,
     pasteboard: "windows",
     pasteboardApp: input.appId,
     config: null,
@@ -316,8 +335,9 @@ export async function createWindowsClipboardAdapter(
       pasteboard: "windows",
       pasteboardApp: input.appId,
       disposableHost: disposable,
-      profile: "default",
+      profile,
       permissions,
+      ...(readProfile && { readProfile }),
       sentinelSha256: createHash("sha256").update(sentinel).digest("hex"),
     }),
     assertOwned: input.assertOwned,

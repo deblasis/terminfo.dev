@@ -154,10 +154,7 @@ import {
   type ProcessMarker,
 } from "./owned-process.ts"
 import { REX_GUI_EXECUTABLE_PATH, REX_SERVER_EXECUTABLE_SUFFIX, rexSessionName } from "./rex-session-launch.ts"
-import {
-  createLineRenditionTracker,
-  readWindowsTerminalRows,
-} from "./windows-terminal-text.ts"
+import { createLineRenditionTracker, readWindowsTerminalRows } from "./windows-terminal-text.ts"
 import {
   fenceWezTermText,
   paneTitleForFence,
@@ -1909,7 +1906,9 @@ function ownedConsoleHostLookup(
 ): ConsoleHostLookup {
   // Only a child whose image is a console host is a candidate; the selection proves the rest.
   const candidates = table.filter(
-    (row) => row.ppid === terminalPid && CONSOLE_HOST_IMAGES.some((image) => windowsCommBase(image) === windowsCommBase(row.comm)),
+    (row) =>
+      row.ppid === terminalPid &&
+      CONSOLE_HOST_IMAGES.some((image) => windowsCommBase(image) === windowsCommBase(row.comm)),
   )
   if (candidates.length <= 1) return consoleHostFromTable(terminalPid, table)
   return consoleHostsSharingImage(candidates, (pid) => readProcessImagePath(pid, kernel))
@@ -1942,6 +1941,12 @@ export async function createOwnedTerminal(options: {
   readWindowsTitle?: TermProbeSource["readTitle"]
   /** The Windows Wintty seam's primary-screen history reader (bracketed/alt-screen scrollback rows). */
   readWindowsScrollback?: TermProbeSource["getScrollback"]
+  /**
+   * Arms the Wintty seam's one-shot clipboard-read grant. Present only when the run drives an armed Wintty
+   * seam; it makes the hosted clipboard an ALLOW profile, so OSC 52 read rows run and cite the grant
+   * instead of staying gated on the shipped default (which asks).
+   */
+  grantWindowsClipboardRead?: () => Promise<void>
   /** Test seam for the 37257 Terminal.app tab-title read; production builds it from the owner assertion. */
   terminalAppTabTitle?: () => Promise<string>
 }): Promise<OwnedTerminal> {
@@ -2328,9 +2333,13 @@ export async function createOwnedTerminal(options: {
       })
     } else if (windowsHosted && hostedWindowsApp?.id === "wintty") {
       // The hosted Windows arm's disposable runner: a fresh github-hosted-runner clipboard holds
-      // nothing worth preserving, so the sentinel path is the whole fixture. Default profile: the
-      // fork's clipboard-read default is ask, so OSC 52 read rows stay gated (as on a Linux
-      // default-profile run) and only OSC 52 write and the App's default paste action are routed.
+      // nothing worth preserving, so the sentinel path is the whole fixture.
+      //
+      // Two profiles, decided by whether the run drives an armed Wintty seam:
+      //  - no seam: the fork's clipboard-read default is ask, so OSC 52 read rows stay gated (as on a
+      //    Linux default-profile run) and only OSC 52 write and the App's default paste action run;
+      //  - armed seam: grantRead answers the one clipboard-read prompt, so the adapter is an ALLOW
+      //    profile and the read rows run, citing the grant rather than the shipped default.
       clipboard = await createWindowsClipboardAdapter({
         appId: hostedWindowsApp.id,
         disposableHost: { receiptKind: "github-hosted-runner" },
@@ -2342,6 +2351,7 @@ export async function createOwnedTerminal(options: {
           posture: "ask",
           source: 'wintty fork (ghostty) src/config/Config.zig:2584: "clipboard-read": ClipboardAccess = .ask',
         },
+        ...(options.grantWindowsClipboardRead && { grantRead: options.grantWindowsClipboardRead }),
       })
     }
     if (!clipboard && binding.platform === "darwin" && terminalApp) {
@@ -2820,30 +2830,32 @@ export async function createOwnedTerminal(options: {
         processOwnerAssertion: parseProcessOwnerAssertion(processOwner),
         ownerAssertionSource: "authenticated-admin-request",
       }),
-      ...(windowsHosted && hostedWindowsApp && {
-        windowsHosted: {
-          appId: hostedWindowsApp.id,
-          ancestor: hostedAncestor,
-          // Which program's buffer a cell read returns, so the evidence can name it.
-          consoleHost: windowsConsoleHost?.status === "named" ? windowsConsoleHost.host : null,
-          consoleHostRefusal: windowsConsoleHost?.status === "refused" ? windowsConsoleHost.reason : null,
-          receiptKind: "github-hosted-runner",
-          receiptSha256: hostedReceiptSha256,
-        },
-      }),
-      ...(windowsOwned && hostedWindowsApp && {
-        // An owned-host measurement. It names no receipt kind, because none was read: the launch
-        // proved the five facts below and claimed nothing about the machine.
-        windowsOwned: {
-          appId: hostedWindowsApp.id,
-          executablePath: windowsOwned.launch.executablePath,
-          ancestor: hostedAncestor,
-          launchRunId: expectedLaunchRunId,
-          instancePid: hostedAncestor.pid,
-          consoleHost: windowsConsoleHost?.status === "named" ? windowsConsoleHost.host : null,
-          consoleHostRefusal: windowsConsoleHost?.status === "refused" ? windowsConsoleHost.reason : null,
-        },
-      }),
+      ...(windowsHosted &&
+        hostedWindowsApp && {
+          windowsHosted: {
+            appId: hostedWindowsApp.id,
+            ancestor: hostedAncestor,
+            // Which program's buffer a cell read returns, so the evidence can name it.
+            consoleHost: windowsConsoleHost?.status === "named" ? windowsConsoleHost.host : null,
+            consoleHostRefusal: windowsConsoleHost?.status === "refused" ? windowsConsoleHost.reason : null,
+            receiptKind: "github-hosted-runner",
+            receiptSha256: hostedReceiptSha256,
+          },
+        }),
+      ...(windowsOwned &&
+        hostedWindowsApp && {
+          // An owned-host measurement. It names no receipt kind, because none was read: the launch
+          // proved the five facts below and claimed nothing about the machine.
+          windowsOwned: {
+            appId: hostedWindowsApp.id,
+            executablePath: windowsOwned.launch.executablePath,
+            ancestor: hostedAncestor,
+            launchRunId: expectedLaunchRunId,
+            instancePid: hostedAncestor.pid,
+            consoleHost: windowsConsoleHost?.status === "named" ? windowsConsoleHost.host : null,
+            consoleHostRefusal: windowsConsoleHost?.status === "refused" ? windowsConsoleHost.reason : null,
+          },
+        }),
       ...(hostedApp && {
         darwinHosted: {
           appId: hostedApp.id,

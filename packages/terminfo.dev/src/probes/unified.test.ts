@@ -5498,6 +5498,80 @@ it.each(defaultClipboardCases)("keeps clipboard fixture routing scoped to $name"
   }
 })
 
+// @failure The seam-granted Wintty clipboard read stays gated as if the app still asked, or runs but is reported
+// as the shipped default rather than naming the grant it ran under.
+// @level l1
+// @consumer serve.ts windowsHosted Wintty seam -> owned-terminal clipboard (grantRead) -> read gate -> liveClipboardProbe.
+it.each([
+  { featureId: "extensions.osc52-read", ids: ["extensions.osc52-read"] },
+  { featureId: "extensions.osc52-clipboard", ids: ["extensions.osc52-clipboard"] },
+])("runs the seam-granted hosted Windows $featureId under the allow profile", async ({ featureId, ids }) => {
+  verifiedBatchFixture()
+  const baseline = "owned windows baseline"
+  let clipboardText = baseline
+  const readProfile = { profile: "allow", setting: "seam:clipboard-answer (one OSC 52 read, Allow, not remembered)" }
+  process.stdout.write = ((text: string) => {
+    if (text === "\x1b[6n") {
+      process.stdin.emit("data", Buffer.from("\x1b[1;1R"))
+      return true
+    }
+    // The OSC 52 query is fenced by a DA1: answer the read with the independently written clipboard, then DA1.
+    if (text.includes("\x1b]52;c;?\x07")) {
+      process.stdin.emit("data", Buffer.from(`\x1b]52;c;${btoa(clipboardText)}\x07\x1b[?1;2c`))
+      return true
+    }
+    if (text.startsWith("\x1b]52;c;")) clipboardText = atob(/\x1b\]52;c;([^\x07]+)\x07/.exec(text)?.[1] ?? "")
+    return true
+  }) as typeof process.stdout.write
+  const clipboard: LinuxClipboardAdapter = {
+    profile: "allow",
+    pasteboard: "windows",
+    pasteboardApp: "wintty",
+    config: null,
+    permissions: "fixture",
+    summary: "{}",
+    assertOwned: async () => {},
+    dispose: async () => {},
+    withClipboardFixture: createClipboardTransaction(
+      baseline,
+      {
+        async readText(trace, kind, verify) {
+          await verify()
+          trace({ kind, at: new Date().toISOString(), length: clipboardText.length })
+          return clipboardText
+        },
+        async writeText(text, trace, kind, verify) {
+          await verify()
+          clipboardText = text
+          trace({ kind, at: new Date().toISOString(), length: text.length })
+        },
+      },
+      { writeDeadlineMs: 25, writePollMs: 5, readProfile },
+    ),
+  }
+  const batch = await runProbeBatch({
+    ids,
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    captureRunId: "a".repeat(32),
+    ownedTerminal: { ...geometryOwner(measured(24, 80)), clipboard },
+  })
+  expect(
+    batch.results.find((result) => result.featureId === featureId),
+    JSON.stringify(batch.results),
+  ).toMatchObject({
+    status: "supported",
+  })
+  expect(batch.observations.find((item) => item.featureId === featureId)).toMatchObject({
+    outcome: "supported",
+    // Both rows are decided by the OSC 52 read reply: the roundtrip's write leg is only the prerequisite.
+    assertionType: "query_reply",
+  })
+  // The grant itself is recorded on the clipboard fixture, which serve.ts writes into the run
+  // (`collector.clipboardFixture`, from clipboard.summary); that the fixture carries the allow profile
+  // is asserted in windows-clipboard.test.ts. Here the claim is only the gate's: a granted read runs
+  // and is decided.
+})
+
 it("runs owned OSC 52 after pixels and retains timestamped independent clipboard operations", async () => {
   verifiedBatchFixture()
   const writes: string[] = []

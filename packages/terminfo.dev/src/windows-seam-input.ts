@@ -90,6 +90,11 @@ export interface SeamInputMechanism extends InputMechanism {
    * single-instance seam pipe; the next request reconnects.
    */
   yieldConnection?(): Promise<void>
+  /**
+   * Arm the app's one-shot clipboard-read grant: the next OSC 52 read prompt is answered Allow (never
+   * remembered). Reports whether a grant is pending afterwards.
+   */
+  clipboardAnswer(): Promise<{ pending: 0 | 1 }>
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/u
@@ -363,6 +368,13 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
         throw new SeamInputRefused(`notification-control: reply lacks a notification id: ${JSON.stringify(reply)}`)
       }
       return reply.id
+    },
+    async clipboardAnswer(): Promise<{ pending: 0 | 1 }> {
+      const reply = await sequence(() => requestNow("clipboard-answer", {}))
+      if (reply.pending !== 0 && reply.pending !== 1) {
+        throw new SeamInputRefused(`clipboard-answer: reply lacks a pending flag: ${JSON.stringify(reply)}`)
+      }
+      return { pending: reply.pending }
     },
     // The seam places the pointer at the active pane's centre and ignores requested coordinates, so
     // the frame only has to admit the points the adapter bounds-checks.

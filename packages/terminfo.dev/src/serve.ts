@@ -2123,6 +2123,12 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
                 if (winttySeam === undefined) throw new Error("the Wintty seam was not installed for this run")
                 return winttySeam.readScreenHistory()
               },
+              // The seam answers Wintty's clipboard-read prompt, so the read rows run under a grant
+              // instead of staying gated on the shipped default. Forwarded to the seam built below.
+              grantWindowsClipboardRead: async () => {
+                if (winttySeam === undefined) throw new Error("the Wintty seam was not installed for this run")
+                await winttySeam.clipboardAnswer()
+              },
             }),
             windowsHosted: { receiptPath: hostedReceipt },
           })

@@ -439,3 +439,21 @@ test("a failed connection attempt can be retried by the next request", async () 
   await seam.focus()
   expect(attempts).toBe(2)
 })
+
+test("clipboardAnswer sends the op and reports whether a grant is pending", async () => {
+  const pipe = new FakePipe()
+  pipe.answers.set("clipboard-answer", { ok: true, pending: 1 })
+  await expect(mechanism(pipe).clipboardAnswer()).resolves.toEqual({ pending: 1 })
+  expect(pipe.lines.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([{ op: "clipboard-answer" }])
+
+  const off = new FakePipe()
+  off.answers.set("clipboard-answer", {
+    ok: false,
+    error: "clipboard-answer is off; set WINTTY_TEST_SEAM_INPUT=1 to arm it",
+  })
+  await expect(mechanism(off).clipboardAnswer()).rejects.toThrow(/clipboard-answer: .*WINTTY_TEST_SEAM_INPUT/u)
+
+  const malformed = new FakePipe()
+  malformed.answers.set("clipboard-answer", { ok: true })
+  await expect(mechanism(malformed).clipboardAnswer()).rejects.toThrow(/clipboard-answer: reply lacks a pending flag/u)
+})

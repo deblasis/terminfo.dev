@@ -33,6 +33,61 @@ function fakeClipboard(initial: string): FakeClipboard {
   return state
 }
 
+/**
+ * @failure A seam-granted clipboard read is presented as the app's default, or the grant never reaches the
+ * terminal before the read is queried.
+ * @level l1
+ * @consumer owned-terminal.ts hosted Wintty clipboard -> unified.ts read gate -> liveClipboardProbe read rows.
+ * @testonly none
+ */
+test("a seam-granted adapter arms the grant before the callback and records an allow profile naming it", async () => {
+  const os = fakeClipboard("")
+  const armed: number[] = []
+  const adapter = await createWindowsClipboardAdapter({
+    appId: "wintty",
+    disposableHost: { receiptKind: "github-hosted-runner" },
+    assertOwned: async () => {},
+    os,
+    grantRead: async () => {
+      armed.push(armed.length + 1)
+    },
+  })
+
+  expect(adapter.profile).toBe("allow")
+  expect(armed).toEqual([])
+  let seen: unknown
+  await adapter.withClipboardFixture(
+    async (fixture) => {
+      seen = fixture.readProfile
+      expect(armed).toHaveLength(1)
+      return { pass: true } as ProbeCallbackResult
+    },
+    () => {},
+    async () => {},
+  )
+  expect(seen).toEqual({ profile: "allow", setting: "seam:clipboard-answer (one OSC 52 read, Allow, not remembered)" })
+  expect(armed).toHaveLength(1)
+})
+
+test("an ungranted adapter keeps the default profile and never arms anything", async () => {
+  const os = fakeClipboard("")
+  const armed: number[] = []
+  const adapter = await createWindowsClipboardAdapter({
+    appId: "wintty",
+    disposableHost: { receiptKind: "github-hosted-runner" },
+    assertOwned: async () => {},
+    os,
+    readDefault: { posture: "ask", source: "fixture default" },
+  })
+  expect(adapter.profile).toBe("default")
+  await adapter.withClipboardFixture(
+    async () => ({ pass: true }) as ProbeCallbackResult,
+    () => {},
+    async () => {},
+  )
+  expect(armed).toEqual([])
+})
+
 test("a disposable hosted Windows clipboard writes its own sentinel and restores it around the callback", async () => {
   const os = fakeClipboard("PRE-EXISTING SECRET")
   let owned = 0
