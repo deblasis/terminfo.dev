@@ -183,8 +183,13 @@ test("a reply over the buffer limit disconnects the seam instead of growing with
     }
   }
   const pipe = new OversizedPipe()
-  const seam = mechanism(pipe)
-  await expect(seam.key("a")).rejects.toThrow(/exceed|reply|disconnected/i)
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: async () => pipe as never,
+    timeoutMs: 60_000,
+  })
+  await expect(seam.key("a")).rejects.toThrow(/reply exceeds \d+ bytes/u)
   expect(pipe.destroyed).toBe(true)
   await expect(seam.key("b")).rejects.toThrow(/disconnected/u)
   expect(pipe.lines).toHaveLength(1)
