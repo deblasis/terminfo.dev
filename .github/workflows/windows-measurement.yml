@@ -24,7 +24,7 @@ on:
         required: false
         default: true
       wintty_seam:
-        description: "Arm the Wintty test seam (WINTTY_TEST_SEAM / WINTTY_TEST_SEAM_INPUT) on the wintty row; experimental, the hosted seam has hung the collector at the 900 s bound"
+        description: "Arm the Wintty test seam (WINTTY_TEST_SEAM / WINTTY_TEST_SEAM_INPUT) on the wintty row; experimental, off by default"
         type: boolean
         required: false
         default: false
@@ -502,7 +502,9 @@ jobs:
               # terminal does not inherit it.
               APP_ARGV=("$RUNNER_TEMP/wintty/Wintty.exe" -e powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$WINTTY_COLLECT_FWD")
               printf '%s\0' "${APP_ARGV[@]}" | node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" --app-argv > "$OUT/app-argv.json"
-              # The seam is opt-in: the hosted seam-enabled run has hung the collector at the 900 s bound.
+              # The seam is opt-in and off by default. The client's pipe is unref'd so the collector
+              # exits after run.json; the connect and each reply are bounded by the request timeout
+              # so a stalled seam fails fast instead of holding the queue.
               # The launch goes through one env invocation so the optional seam variables are plain
               # arguments in an array; a splice inside a backslash-continued assignment list is split.
               WINTTY_SEAM_ARGS=()
