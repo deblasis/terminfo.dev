@@ -440,6 +440,34 @@ test("a failed connection attempt can be retried by the next request", async () 
   expect(attempts).toBe(2)
 })
 
+test("a connection that never completes refuses after the timeout and is treated as disconnected", async () => {
+  let attempts = 0
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: () => {
+      attempts += 1
+      return new Promise<NodeJS.ReadWriteStream>(() => {})
+    },
+    timeoutMs: 20,
+  })
+  await expect(seam.key("a")).rejects.toThrow(/connect: no seam connection within 20 ms/u)
+  await expect(seam.key("a")).rejects.toThrow(/disconnected/u)
+  expect(attempts).toBe(1)
+})
+
+test("yieldConnection settles while the connection is still pending", async () => {
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: () => new Promise<NodeJS.ReadWriteStream>(() => {}),
+    timeoutMs: 20,
+  })
+  const pending = expect(seam.key("a")).rejects.toThrow(/connect: no seam connection within 20 ms/u)
+  await seam.yieldConnection!()
+  await pending
+})
+
 test("clipboardAnswer sends the op and reports whether a grant is pending", async () => {
   const pipe = new FakePipe()
   pipe.answers.set("clipboard-answer", { ok: true, pending: 1 })

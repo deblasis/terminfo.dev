@@ -133,8 +133,26 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
   async function ready(): Promise<NodeJS.ReadWriteStream> {
     if (opened === undefined) {
       let connecting: Promise<NodeJS.ReadWriteStream>
-      connecting = connect(path)
+      // The connect itself had no deadline, so a pipe that accepts the name and never completes
+      // held the whole queue. Bound it with the per-request timeout, and treat a deadline that
+      // fires like a missing reply: disconnected.
+      const attempt = connect(path)
+      let deadline: ReturnType<typeof setTimeout> | undefined
+      let timedOut = false
+      connecting = Promise.race([
+        attempt,
+        new Promise<NodeJS.ReadWriteStream>((_resolve, reject) => {
+          deadline = setTimeout(() => {
+            timedOut = true
+            const reason = `connect: no seam connection within ${String(timeoutMs)} ms; the seam is treated as disconnected`
+            broken = reason
+            reject(new SeamInputRefused(reason))
+          }, timeoutMs)
+          ;(deadline as { unref?: () => void }).unref?.()
+        }),
+      ])
         .then((stream) => {
+          if (deadline !== undefined) clearTimeout(deadline)
           stream.setEncoding("utf8")
           stream.on("data", (chunk: string) => {
             buffer += chunk
@@ -156,9 +174,17 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
           return stream
         })
         .catch((error) => {
+          if (deadline !== undefined) clearTimeout(deadline)
           if (opened === connecting) opened = undefined
           throw error
         })
+      void attempt.then(
+        (stream) => {
+          // A connect that lands after the deadline must not stay open.
+          if (timedOut) (stream as { destroy?: () => void }).destroy?.()
+        },
+        () => undefined,
+      )
       opened = connecting
     }
     return opened
