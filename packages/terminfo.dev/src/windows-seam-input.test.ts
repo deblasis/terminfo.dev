@@ -10,7 +10,12 @@ import { createServer, type Server, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, test } from "vitest"
-import { createSeamInputMechanism, SeamInputRefused, seamTokenFromEnvironment } from "./windows-seam-input.ts"
+import {
+  createSeamInputMechanism,
+  SEAM_MAX_REPLY_BYTES,
+  SeamInputRefused,
+  seamTokenFromEnvironment,
+} from "./windows-seam-input.ts"
 import { createInjectedInput } from "./input-fixture.ts"
 
 const TOKEN = "0123456789abcdef0123456789abcdef"
@@ -167,6 +172,42 @@ test("a seam that never answers refuses after the timeout and is treated as disc
   await expect(seam.key("a")).rejects.toThrow(/terminal-key: no seam reply within 20 ms/u)
   await expect(seam.key("a")).rejects.toThrow(/disconnected/u)
   expect(pipe.lines).toHaveLength(1)
+})
+
+test("a reply over the buffer limit disconnects the seam instead of growing without bound", async () => {
+  class OversizedPipe extends FakePipe {
+    override write(line: string): boolean {
+      this.lines.push(line)
+      queueMicrotask(() => this.emit("data", "x".repeat(SEAM_MAX_REPLY_BYTES + 1)))
+      return true
+    }
+  }
+  const pipe = new OversizedPipe()
+  const seam = mechanism(pipe)
+  await expect(seam.key("a")).rejects.toThrow(/exceed|reply|disconnected/i)
+  expect(pipe.destroyed).toBe(true)
+  await expect(seam.key("b")).rejects.toThrow(/disconnected/u)
+  expect(pipe.lines).toHaveLength(1)
+})
+
+test("a stream error never exposes the session token", async () => {
+  class ErrorPipe extends FakePipe {
+    override write(line: string): boolean {
+      this.lines.push(line)
+      queueMicrotask(() => this.emit("error", new Error(`connect ENOENT \\\\.\\pipe\\wintty-test-seam-${TOKEN}`)))
+      return true
+    }
+  }
+  const pipe = new ErrorPipe()
+  let message = ""
+  try {
+    await mechanism(pipe).key("a")
+  } catch (error) {
+    message = (error as Error).message
+  }
+  expect(message).toMatch(/terminal-key: /u)
+  expect(message).toContain("<token>")
+  expect(message).not.toContain(TOKEN)
 })
 
 /**
@@ -456,6 +497,72 @@ test("a connection that never completes refuses after the timeout and is treated
   expect(attempts).toBe(1)
 })
 
+test("a connect deadline leaves focus and later requests disconnected without reconnecting", async () => {
+  let attempts = 0
+  const pipe = new FakePipe()
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: () => {
+      attempts += 1
+      return attempts === 1 ? new Promise<NodeJS.ReadWriteStream>(() => {}) : Promise.resolve(pipe as never)
+    },
+    timeoutMs: 20,
+  })
+  await expect(seam.key("a")).rejects.toThrow(/connect: no seam connection within 20 ms/u)
+  await expect(seam.focus()).rejects.toThrow(/disconnected/u)
+  expect(attempts).toBe(1)
+  await expect(seam.key("b")).rejects.toThrow(/disconnected/u)
+})
+
+test("a connect that misses its deadline has its signal aborted", async () => {
+  let captured: AbortSignal | undefined
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: (_path, signal) => {
+      captured = signal
+      return new Promise<NodeJS.ReadWriteStream>(() => {})
+    },
+    timeoutMs: 20,
+  })
+  await expect(seam.key("a")).rejects.toThrow(/within 20 ms/u)
+  expect(captured?.aborted).toBe(true)
+})
+
+test("a connect error never exposes the session token", async () => {
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: () => Promise.reject(new Error(`connect ENOENT \\\\.\\pipe\\wintty-test-seam-${TOKEN}`)),
+  })
+  let message = ""
+  try {
+    await seam.focus()
+  } catch (error) {
+    message = (error as Error).message
+  }
+  expect(message).toMatch(/connect ENOENT/u)
+  expect(message).toContain("<token>")
+  expect(message).not.toContain(TOKEN)
+})
+
+test("a connection that lands after the timeout is destroyed", async () => {
+  const { promise, resolve } = Promise.withResolvers<NodeJS.ReadWriteStream>()
+  const pipe = new FakePipe()
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: () => promise,
+    timeoutMs: 20,
+  })
+  await expect(seam.key("a")).rejects.toThrow(/connect: no seam connection within 20 ms/u)
+  resolve(pipe as never)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(pipe.destroyed).toBe(true)
+})
+
 test("yieldConnection settles while the connection is still pending", async () => {
   const seam = createSeamInputMechanism({
     token: TOKEN,
@@ -466,6 +573,18 @@ test("yieldConnection settles while the connection is still pending", async () =
   const pending = expect(seam.key("a")).rejects.toThrow(/connect: no seam connection within 20 ms/u)
   await seam.yieldConnection!()
   await pending
+})
+
+test("yieldConnection detaches a pending focus connect and lets the deadline refuse it", async () => {
+  const seam = createSeamInputMechanism({
+    token: TOKEN,
+    keyScan: scan,
+    connect: () => new Promise<NodeJS.ReadWriteStream>(() => {}),
+    timeoutMs: 20,
+  })
+  const focus = expect(seam.focus()).rejects.toThrow(/connect: no seam connection within 20 ms/u)
+  await expect(seam.yieldConnection!()).resolves.toBeUndefined()
+  await focus
 })
 
 test("clipboardAnswer sends the op and reports whether a grant is pending", async () => {

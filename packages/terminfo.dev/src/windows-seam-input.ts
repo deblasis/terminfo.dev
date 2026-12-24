@@ -19,6 +19,8 @@ const PIPE_PREFIX = "wintty-test-seam-"
 const SESSION_TOKEN = /^[0-9a-f]{32}$/u
 /** A missing reply fails the request and disconnects the seam instead of hanging the collector. */
 const SEAM_REQUEST_TIMEOUT_MS = 5000
+/** The largest reply line the client buffers before treating the stream as disconnected (1 MiB). */
+export const SEAM_MAX_REPLY_BYTES = 1024 * 1024
 
 /** A refusal from the seam, or from this client before anything was sent. */
 export class SeamInputRefused extends Error {
@@ -28,8 +30,11 @@ export class SeamInputRefused extends Error {
 export interface SeamInputOptions {
   /** The app's WINTTY_TEST_SEAM session token. */
   readonly token: string
-  /** Injection seam for tests: a connected duplex. Production connects to the named pipe. */
-  readonly connect?: (path: string) => Promise<NodeJS.ReadWriteStream>
+  /**
+   * Injection seam for tests: a connected duplex. Production connects to the named pipe. The
+   * signal aborts a connect whose deadline has passed.
+   */
+  readonly connect?: (path: string, signal?: AbortSignal) => Promise<NodeJS.ReadWriteStream>
   /** Injection seam for tests: the layout's character scan. Production asks user32. */
   readonly keyScan?: (char: string) => { vk: number; shiftState: number } | null
   /** Per-request reply timeout; defaults to SEAM_REQUEST_TIMEOUT_MS. */
@@ -110,11 +115,14 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
   }
   const path = `\\\\.\\pipe\\${PIPE_PREFIX}${options.token}`
   const timeoutMs = options.timeoutMs ?? SEAM_REQUEST_TIMEOUT_MS
+  const redact = (text: string): string => text.replaceAll(options.token, "<token>")
   const connect =
     options.connect ??
-    ((pipe: string): Promise<NodeJS.ReadWriteStream> => {
+    ((pipe: string, signal?: AbortSignal): Promise<NodeJS.ReadWriteStream> => {
       const { promise, resolve, reject } = Promise.withResolvers<NodeJS.ReadWriteStream>()
       const socket = createConnection(pipe)
+      if (signal?.aborted === true) socket.destroy()
+      else signal?.addEventListener("abort", () => socket.destroy(), { once: true })
       socket.once("connect", () => resolve(socket))
       socket.once("error", reject)
       // The pipe stays usable for requests but must not keep the collector alive: the CLI has no
@@ -131,12 +139,14 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
   let queue: Promise<unknown> = Promise.resolve()
 
   async function ready(): Promise<NodeJS.ReadWriteStream> {
+    if (broken !== undefined) throw new SeamInputRefused(broken)
     if (opened === undefined) {
       let connecting: Promise<NodeJS.ReadWriteStream>
       // The connect itself had no deadline, so a pipe that accepts the name and never completes
       // held the whole queue. Bound it with the per-request timeout, and treat a deadline that
       // fires like a missing reply: disconnected.
-      const attempt = connect(path)
+      const abort = new AbortController()
+      const attempt = connect(path, abort.signal)
       let deadline: ReturnType<typeof setTimeout> | undefined
       let timedOut = false
       connecting = Promise.race([
@@ -144,6 +154,7 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
         new Promise<NodeJS.ReadWriteStream>((_resolve, reject) => {
           deadline = setTimeout(() => {
             timedOut = true
+            abort.abort()
             const reason = `connect: no seam connection within ${String(timeoutMs)} ms; the seam is treated as disconnected`
             broken = reason
             reject(new SeamInputRefused(reason))
@@ -156,6 +167,16 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
           stream.setEncoding("utf8")
           stream.on("data", (chunk: string) => {
             buffer += chunk
+            if (buffer.length > SEAM_MAX_REPLY_BYTES) {
+              buffer = ""
+              const reason = `reply exceeds ${String(SEAM_MAX_REPLY_BYTES)} bytes; the seam is treated as disconnected`
+              broken = reason
+              const settle = answer
+              answer = undefined
+              settle?.(JSON.stringify({ ok: false, op: "connection", error: reason }))
+              stream.destroy()
+              return
+            }
             for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
               const line = buffer.slice(0, end)
               buffer = buffer.slice(end + 1)
@@ -169,14 +190,16 @@ export function createSeamInputMechanism(options: SeamInputOptions): SeamInputMe
           stream.on("error", (error: Error) => {
             const settle = answer
             answer = undefined
-            settle?.(JSON.stringify({ ok: false, op: "connection", error: error.message }))
+            settle?.(JSON.stringify({ ok: false, op: "connection", error: redact(error.message) }))
           })
           return stream
         })
-        .catch((error) => {
+        .catch((error: unknown) => {
+          abort.abort()
           if (deadline !== undefined) clearTimeout(deadline)
           if (opened === connecting) opened = undefined
-          throw error
+          const message = error instanceof Error ? error.message : String(error)
+          throw new SeamInputRefused(redact(message))
         })
       void attempt.then(
         (stream) => {
