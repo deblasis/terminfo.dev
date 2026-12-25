@@ -282,6 +282,16 @@ jobs:
             wintty)
               WINTTY_DIR="$RUNNER_TEMP/wintty"
               WINTTY_ZIP="$RUNNER_TEMP/measurement-artifacts/wintty-portable.zip"
+              # The fixture is one release asset. Unset, it is wintty-portable.zip in a
+              # release of this repository (the earlier fixtures). WINTTY_FIXTURE_REPO
+              # and WINTTY_FIXTURE_ASSET point at another repository's public release,
+              # such as deblasis/wintty w1.0.0-rc.11 with
+              # wintty-1.0.0-rc.11-oss-seam-debug-win-x64.zip; that one is fetched from
+              # its public URL because this job's token is scoped to this repository.
+              WINTTY_REPO="${{ vars.WINTTY_FIXTURE_REPO }}"
+              if [ -z "$WINTTY_REPO" ]; then WINTTY_REPO="$GITHUB_REPOSITORY"; fi
+              WINTTY_ASSET="${{ vars.WINTTY_FIXTURE_ASSET }}"
+              if [ -z "$WINTTY_ASSET" ]; then WINTTY_ASSET=wintty-portable.zip; fi
               WINTTY_RELEASE="${{ vars.WINTTY_FIXTURE_RELEASE }}"
               if [ -z "$WINTTY_RELEASE" ]; then WINTTY_RELEASE=wintty-fixture; fi
               WINTTY_EXPECTED_SHA256="${{ vars.WINTTY_FIXTURE_SHA256 }}"
@@ -293,7 +303,15 @@ jobs:
                 echo "Configure WINTTY_FIXTURE_SHA256 with the pinned Wintty portable ZIP SHA-256" >&2
                 exit 1
               fi
-              gh release download "$WINTTY_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern wintty-portable.zip --dir "$RUNNER_TEMP/measurement-artifacts" --clobber
+              if [ "$WINTTY_REPO" = "$GITHUB_REPOSITORY" ]; then
+                gh release download "$WINTTY_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "$WINTTY_ASSET" --dir "$RUNNER_TEMP/measurement-artifacts" --clobber
+              else
+                curl -fsSL -o "$RUNNER_TEMP/measurement-artifacts/$WINTTY_ASSET" \
+                  "https://github.com/$WINTTY_REPO/releases/download/$WINTTY_RELEASE/$WINTTY_ASSET"
+              fi
+              if [ "$WINTTY_ASSET" != "wintty-portable.zip" ]; then
+                mv "$RUNNER_TEMP/measurement-artifacts/$WINTTY_ASSET" "$WINTTY_ZIP"
+              fi
               WINTTY_ACTUAL_SHA256="$(sha256_file "$WINTTY_ZIP")"
               WINTTY_WIN_ZIP="$(cygpath -w "$WINTTY_ZIP")"
               echo "Wintty portable ZIP sha256: $WINTTY_ACTUAL_SHA256 ($WINTTY_ZIP)"
@@ -308,7 +326,7 @@ jobs:
               WIN_EXE="$(cygpath -w "$WINTTY_DIR/Wintty.exe")"
               WINTTY_VERSION="$(powershell -NoProfile -Command "(Get-Item -LiteralPath '$WIN_EXE').VersionInfo.ProductVersion" | tr -d '\r\n')"
               if [ -z "$WINTTY_VERSION" ]; then echo "Wintty executable has no ProductVersion" >&2; exit 1; fi
-              jq -n --arg version "$WINTTY_VERSION" --arg url "gh release $WINTTY_RELEASE" --arg sha256 "$WINTTY_ACTUAL_SHA256" --arg executable "$WIN_EXE" \
+              jq -n --arg version "$WINTTY_VERSION" --arg url "gh release $WINTTY_REPO@$WINTTY_RELEASE ($WINTTY_ASSET)" --arg sha256 "$WINTTY_ACTUAL_SHA256" --arg executable "$WIN_EXE" \
                 '{version:$version,url:$url,sha256:$sha256,executable:$executable}' > "$RUNNER_TEMP/measurement-artifacts/wintty-archive.json"
               ;;
             *) echo "Unknown Windows measurement app: $APP_ID" >&2; exit 1 ;;
@@ -489,7 +507,11 @@ jobs:
               if [ -z "$WINTTY_TEMP_ROOT_WIN" ]; then echo "Wintty temp root was not created" >&2; exit 1; fi
               WINTTY_TEMP_ROOT="$(cygpath -u "$WINTTY_TEMP_ROOT_WIN")"
               mkdir -p "$WINTTY_TEMP_ROOT/wintty" "$WINTTY_TEMP_ROOT/state" "$WINTTY_TEMP_ROOT/sessiond/data" "$WINTTY_TEMP_ROOT/sessiond/logs" "$WINTTY_TEMP_ROOT/sessiond/bin"
-              cp -r "$RUNNER_TEMP/wintty/sessiond/." "$WINTTY_TEMP_ROOT/sessiond/bin/"
+              # The OSS zip carries no sessiond directory; the env vars below stay set
+              # for builds that do.
+              if [ -d "$RUNNER_TEMP/wintty/sessiond" ]; then
+                cp -r "$RUNNER_TEMP/wintty/sessiond/." "$WINTTY_TEMP_ROOT/sessiond/bin/"
+              fi
               cp "$COMMAND_PATH" "$WINTTY_TEMP_ROOT/collect.ps1"
               WINTTY_RUN_ID="$(node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" run-id "$OUT/job-start.json" | tr -d '\r\n')"
               if ! printf '%s' "$WINTTY_RUN_ID" | grep -Eq '^[0-9a-f]{32}$'; then
