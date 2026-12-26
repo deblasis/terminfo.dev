@@ -140,16 +140,22 @@ export function createTermProbeSource({
       writeTTY(text)
     },
     async queryCursorPosition() {
-      const result = await queryCursorPosition()
+      // A row's cursor-position query needs the DA1 sentinel like its other probes: without it the
+      // artifact cannot credit the reply to the terminal rather than the console host.
+      const result = await queryCursorPosition(process.env.TERMINFO_SENTINEL_FIRST === "1")
       if (!result) return null
       return { row: result[0], col: result[1] }
     },
-    measureRenderedWidth,
+    measureRenderedWidth: (text) => measureRenderedWidth(text, process.env.TERMINFO_SENTINEL_FIRST === "1"),
     query,
     queryOutcome,
-    queryWithSentinel,
-    queryWithSentinelOutcome,
-    queryMode,
+    queryWithSentinel: (sequence, pattern, timeoutMs) =>
+      queryWithSentinel(sequence, pattern, timeoutMs, process.env.TERMINFO_SENTINEL_FIRST === "1"),
+    // The rows opt in from the environment; the collector's own calibration does not, because a
+    // sentinel-first read waits its grace window every time and the calibration has a fixed budget.
+    queryWithSentinelOutcome: (sequence, pattern, timeoutMs) =>
+      queryWithSentinelOutcome(sequence, pattern, timeoutMs, undefined, process.env.TERMINFO_SENTINEL_FIRST === "1"),
+    queryMode: (modeNumber) => queryMode(modeNumber, process.env.TERMINFO_SENTINEL_FIRST === "1"),
     readInput: (pattern, timeoutMs = 1000, inject) => readResponse(pattern, timeoutMs, inject),
     readInjected: (pattern, timeoutMs, inject) => readInjectedOutcome(pattern, timeoutMs, inject),
     get cols() {

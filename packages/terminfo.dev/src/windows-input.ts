@@ -113,8 +113,12 @@ const INTEGRITY_NAMES: Readonly<Record<number, string>> = {
   0x4000: "system",
 }
 
-/** X keysym names the probes send, as Windows virtual keys; `extended` sets KEYEVENTF_EXTENDEDKEY. */
-const NAMED_KEYS: Readonly<Record<string, { vk: number; extended: boolean }>> = {
+/**
+ * X keysym names the probes send, as Windows virtual keys; `extended` sets KEYEVENTF_EXTENDEDKEY.
+ * `text` is the character a named key produces, when it produces one: a keypad key needs it to
+ * reach a shell at all (the test seam's key event buffers until its text arrives).
+ */
+const NAMED_KEYS: Readonly<Record<string, { vk: number; extended: boolean; text?: string }>> = {
   Return: { vk: 0x0d, extended: false },
   Tab: { vk: 0x09, extended: false },
   space: { vk: 0x20, extended: false },
@@ -133,10 +137,10 @@ const NAMED_KEYS: Readonly<Record<string, { vk: number; extended: boolean }>> = 
   Page_Up: { vk: 0x21, extended: true },
   Next: { vk: 0x22, extended: true },
   Page_Down: { vk: 0x22, extended: true },
-  KP_Add: { vk: 0x6b, extended: false },
-  KP_Subtract: { vk: 0x6d, extended: false },
-  KP_Multiply: { vk: 0x6a, extended: false },
-  KP_Divide: { vk: 0x6f, extended: true },
+  KP_Add: { vk: 0x6b, extended: false, text: "+" },
+  KP_Subtract: { vk: 0x6d, extended: false, text: "-" },
+  KP_Multiply: { vk: 0x6a, extended: false, text: "*" },
+  KP_Divide: { vk: 0x6f, extended: true, text: "/" },
   KP_Enter: { vk: 0x0d, extended: true },
 }
 
@@ -168,12 +172,20 @@ const MODIFIERS: Readonly<Record<string, { vk: number; extended: boolean; shiftB
   cmd: { vk: VK_LWIN, extended: true, shiftBit: 0 },
 }
 
+/** One keysym after parsing: the modifier keys it names and the key itself. */
+interface ParsedKeysym {
+  readonly modifiers: readonly { vk: number; extended: boolean }[]
+  readonly key: { vk: number; extended: boolean }
+  /** The printable character the keysym names, when it names one. Named keys have none. */
+  readonly text?: string
+}
+
 /**
- * The SendInput records for one keysym: modifier presses, the key press and release, then the
- * modifier releases in reverse, so every press has its release in the same call. A character goes
- * through the layout's own VkKeyScan, and any shift state the layout needs joins the named modifiers.
+ * Parse one keysym into its modifier keys and the key itself. Shared by the SendInput mechanism
+ * (which turns the result into records) and the test-seam mechanism (which sends vk + booleans),
+ * so the two cannot disagree about what `ctrl+b` or `Prior` means.
  */
-export function keyEvents(keys: string, os: Pick<Win32InputOs, "keyScan" | "scanCode">): Win32InputEvent[] {
+function parseKeysymParts(keys: string, os: Pick<Win32InputOs, "keyScan">): ParsedKeysym {
   // "+" alone, or last after a modifier ("ctrl++"), is the plus character itself.
   const plus = keys === "+" || keys.endsWith("++")
   const parts = plus ? (keys === "+" ? [] : keys.slice(0, -2).split("+")) : keys.split("+")
@@ -189,9 +201,11 @@ export function keyEvents(keys: string, os: Pick<Win32InputOs, "keyScan" | "scan
     add(modifier)
   }
   let key: { vk: number; extended: boolean }
+  let text: string | undefined
   const named = NAMED_KEYS[name]
   if (named) {
     key = named
+    text = named.text
   } else if (name.startsWith("code:")) {
     throw new WindowsInputRefused(
       `Windows key ${JSON.stringify(keys)}: code: names a macOS virtual keycode, which has no Windows meaning`,
@@ -213,7 +227,69 @@ export function keyEvents(keys: string, os: Pick<Win32InputOs, "keyScan" | "scan
       if (modifier.shiftBit !== 0 && (scan.shiftState & modifier.shiftBit) !== 0) add(modifier)
     }
     key = { vk: scan.vk, extended: false }
+    text = character
   }
+  return { modifiers, key, ...(text === undefined ? {} : { text }) }
+}
+
+/**
+ * One keysym in the test seam's spelling: a virtual key with the modifiers as booleans. The seam
+ * holds no keys down, so modifiers travel beside the key rather than as presses.
+ */
+export function keysymForSeam(
+  keys: string,
+  os: Pick<Win32InputOs, "keyScan">,
+): {
+  vk: number
+  extended: boolean
+  ctrl: boolean
+  shift: boolean
+  alt: boolean
+  /** The key's own character, even under a chord: ctrl+i is the key I with ctrl held. */
+  unshifted?: string
+  /** The text the key types; absent when a control/alt chord turns it into a key event. */
+  text?: string
+} {
+  const { modifiers, key, text } = parseKeysymParts(keys, os)
+  const has = (vk: number) => modifiers.some((modifier) => modifier.vk === vk)
+  if (has(VK_LWIN)) {
+    throw new WindowsInputRefused(`Windows key ${JSON.stringify(keys)}: the test seam cannot hold the Windows key`)
+  }
+  const ctrl = has(VK_CONTROL)
+  const alt = has(VK_MENU)
+  // The key's own character is the typed one without its case: for a letter that is the
+  // lowercase form. A shifted symbol's unshifted form needs the layout's other case, which
+  // VkKeyScan does not name, so the typed character stands in and the limit is stated here.
+  const unshifted = text === undefined ? undefined : text.toLocaleLowerCase("en-US")
+  return {
+    vk: key.vk,
+    extended: key.extended,
+    ctrl,
+    shift: has(VK_SHIFT),
+    alt,
+    ...(unshifted === undefined ? {} : { unshifted }),
+    // The character a real WM_CHAR delivers for this key. A ctrl chord on an ASCII letter
+    // produces the control byte (letter & 0x1F), which is what lets the buffered press be
+    // dispatched; an alt chord produces none the app forwards, so it stays absent.
+    ...(text === undefined
+      ? {}
+      : alt
+        ? {}
+        : ctrl && unshifted !== undefined && /[a-z]/u.test(unshifted)
+          ? { text: String.fromCharCode(unshifted.charCodeAt(0) & 0x1f) }
+          : ctrl
+            ? {}
+            : { text }),
+  }
+}
+
+/**
+ * The SendInput records for one keysym: modifier presses, the key press and release, then the
+ * modifier releases in reverse, so every press has its release in the same call. A character goes
+ * through the layout's own VkKeyScan, and any shift state the layout needs joins the named modifiers.
+ */
+export function keyEvents(keys: string, os: Pick<Win32InputOs, "keyScan" | "scanCode">): Win32InputEvent[] {
+  const { modifiers, key } = parseKeysymParts(keys, os)
   const record = (entry: { vk: number; extended: boolean }, up: boolean): Win32InputEvent => ({
     kind: "key",
     vk: entry.vk,

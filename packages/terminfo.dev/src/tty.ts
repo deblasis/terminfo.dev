@@ -627,26 +627,49 @@ export async function queryOutcome(sequence: string, responsePattern: RegExp, ti
   )
 }
 
+/**
+ * Whether this query may carry its DA1 sentinel in front.
+ *
+ * Measured, the terminal answers the sentinel and the query itself (the replies carry ghostty's
+ * DA1 `ESC[?62;4;22;52c`, its tertiary DA `ESC P!|`, and `xterm-ghostty` for XTGETTCAP), so a
+ * sentinel written first puts the terminal's DA1 at byte 0 of the read, which is what credits the
+ * row to the terminal.
+ *
+ * The kitty keyboard flag query is the exception: its reply is `CSI ? flags u`, and a DA1 in
+ * front makes the row's own parser read the flags as out of order. Measured in runs 17, 21, 22
+ * and 25: the six extensions.kitty-keyboard rows and input.csi-u became probe-invalid.
+ */
+export function sentinelFirstAllowed(sequence: string, requested: boolean): boolean {
+  if (!requested) return false
+  // The kitty keyboard flag query's reply is `CSI ? flags u`; a DA1 in front of it reads as
+  // out of order. OSC 7501's spec requires its detection reply BEFORE the DA1 reply, so a
+  // sentinel in front inverts the order the row proves.
+  if (/^\u001b\[\?[0-9;]*u$/u.test(sequence)) return false
+  if (/^\u001b\]7501;/u.test(sequence)) return false
+  return true
+}
+
 /** Preserve the reason for a missing reply; DA1 is only an end marker. */
 export async function queryWithSentinelOutcome(
   sequence: string,
   responsePattern: RegExp,
   timeoutMs = 2000,
   graceMs: number = sentinelGraceMs(),
+  sentinelFirst = false,
 ): Promise<QueryOutcome> {
   // DA1 is the requested answer here; a second DA1 cannot distinguish it from a sentinel.
   if (sequence === "\x1b[c") {
     return queryOutcome(sequence, responsePattern, timeoutMs)
   }
+  // The order decides whether the row can be credited to the terminal. Measured, the terminal
+  // answers both: the read carries ghostty's DA1, its tertiary DA and xterm-ghostty. Sent last, a
+  // terminal that answers the query first leaves a reply whose DA1 is not at byte 0, which the
+  // artifact then calls the host's; sent first, the DA1 is at byte 0 and the query's answer
+  // follows. The kitty flag query is the exception and the predicate knows it.
+  const first = sentinelFirstAllowed(sequence, sentinelFirst)
+  const sent = first ? `\x1b[c${sequence}` : `${sequence}\x1b[c`
   return withTTYOperation(() =>
-    matchResponse(
-      responsePattern,
-      timeoutMs,
-      () => ttyHost().write(sequence + "\x1b[c", "query"),
-      true,
-      sequence + "\x1b[c",
-      graceMs,
-    ),
+    matchResponse(responsePattern, timeoutMs, () => ttyHost().write(sent, "query"), true, sent, graceMs),
   )
 }
 
@@ -666,8 +689,9 @@ export async function queryWithSentinel(
   sequence: string,
   responsePattern: RegExp,
   timeoutMs = 2000,
+  sentinelFirst = false,
 ): Promise<string[] | null> {
-  const outcome = await queryWithSentinelOutcome(sequence, responsePattern, timeoutMs)
+  const outcome = await queryWithSentinelOutcome(sequence, responsePattern, timeoutMs, undefined, sentinelFirst)
   return outcome.match
 }
 
@@ -675,7 +699,15 @@ export async function queryWithSentinel(
  * Query cursor position via DSR 6 (Device Status Report).
  * Returns [row, col] (1-based) or null if no response.
  */
-export async function queryCursorPosition(): Promise<[number, number] | null> {
+export async function queryCursorPosition(sentinelFirst = false): Promise<[number, number] | null> {
+  if (sentinelFirst) {
+    const outcome = await queryWithSentinelOutcome("\x1b[6n", /\x1b\[([1-9]\d*);([1-9]\d*)R/, 1000, undefined, true)
+    if (outcome.reason !== "reply" || !outcome.match) return null
+    const row = Number(outcome.match[1])
+    const col = Number(outcome.match[2])
+    if (!Number.isSafeInteger(row) || !Number.isSafeInteger(col)) return null
+    return [row, col]
+  }
   const match = await query("\x1b[6n", /\x1b\[(\d+);(\d+)R/)
   if (!match?.[1] || !match[2]) return null
   return [parseInt(match[1], 10), parseInt(match[2], 10)]
@@ -689,33 +721,33 @@ export async function queryCursorPosition(): Promise<[number, number] | null> {
  * between, reads the same cell: a stale or overtaking reply disagrees there and is refused, and the trailing control
  * still proves the transport moved afterwards.
  */
-export async function measureRenderedWidth(text: string): Promise<RenderedWidthResult> {
+export async function measureRenderedWidth(text: string, sentinelFirst = false): Promise<RenderedWidthResult> {
   return withTTYOperation(async () => {
     writeTTY("\x1b7")
     try {
       writeTTY("\x1b[2;1H")
-      const secondRow = await queryCursorPosition()
+      const secondRow = await queryCursorPosition(sentinelFirst)
       if (!secondRow) return { kind: "no-reply", step: "origin" }
       if (secondRow[0] !== 2 || secondRow[1] !== 1) {
         return { kind: "control-mismatch", step: "origin", observed: { row: secondRow[0], col: secondRow[1] } }
       }
 
       writeTTY("\x1b[1;1HA")
-      const ascii = await queryCursorPosition()
+      const ascii = await queryCursorPosition(sentinelFirst)
       if (!ascii) return { kind: "no-reply", step: "ascii" }
       if (ascii[0] !== 1 || ascii[1] !== 2) {
         return { kind: "control-mismatch", step: "ascii", observed: { row: ascii[0], col: ascii[1] } }
       }
 
       writeTTY("\x1b[1;1H" + text)
-      const pos = await queryCursorPosition()
+      const pos = await queryCursorPosition(sentinelFirst)
       if (!pos) return { kind: "no-reply", step: "sample" }
       if (pos[0] > 1) return { kind: "wrapped", observed: { row: pos[0], col: pos[1] } }
       if (pos[0] !== 1 || !Number.isSafeInteger(pos[1]) || pos[1] < 1) {
         return { kind: "control-mismatch", step: "sample", observed: { row: pos[0], col: pos[1] } }
       }
       if (pos[1] === 1) {
-        const settled = await queryCursorPosition()
+        const settled = await queryCursorPosition(sentinelFirst)
         if (!settled) return { kind: "no-reply", step: "sample" }
         if (settled[0] !== 1 || settled[1] !== 1) {
           return { kind: "control-mismatch", step: "sample", observed: { row: settled[0], col: settled[1] } }
@@ -723,7 +755,7 @@ export async function measureRenderedWidth(text: string): Promise<RenderedWidthR
       }
 
       writeTTY("A")
-      const next = await queryCursorPosition()
+      const next = await queryCursorPosition(sentinelFirst)
       if (!next) return { kind: "no-reply", step: "trailing" }
       if (next[0] > 1) return { kind: "wrapped", observed: { row: next[0], col: next[1] } }
       if (next[0] !== 1 || next[1] !== pos[1] + 1) {
@@ -814,8 +846,11 @@ export async function measureUtf8Decoding(): Promise<Utf8DecodingReading> {
  * Uses DA1 sentinel for fast negative detection.
  * Returns "set", "reset", "unknown", or null (no response).
  */
-export async function queryMode(modeNumber: number): Promise<"set" | "reset" | "unknown" | null> {
-  const match = await queryWithSentinel(`\x1b[?${modeNumber}$p`, decrpmReplyPattern(modeNumber))
+export async function queryMode(
+  modeNumber: number,
+  sentinelFirst = false,
+): Promise<"set" | "reset" | "unknown" | null> {
+  const match = await queryWithSentinel(`\x1b[?${modeNumber}$p`, decrpmReplyPattern(modeNumber), 2000, sentinelFirst)
   if (!match) return null
   return decrpmStatus(match[1])
 }
