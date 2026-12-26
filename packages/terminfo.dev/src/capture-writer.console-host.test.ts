@@ -5,7 +5,9 @@
  *   whatever the result's status and whether it came from a query reply or the screen. conhost.exe is the console host
  *   itself, so its own results are not held.
  * @failure a Windows result read from the screen, or an Untestable result, keeps its status though the console host could
- *   have caused it (WezTerm 20240203-110809 read Unsupported for mode 1047 on Windows, Supported on macOS).
+ *   have caused it (WezTerm 20240203-110809 read Unsupported for mode 1047 on Windows, Supported on macOS). A reply a
+ *   terminal wrote before the console host's DA1 stays To do on the queries the host forwards (kitty keyboard flags,
+ *   OSC 7501), or is released on the queries the host can answer itself (DSR, DA, DECRQM, DECRQSS, OSC colour).
  * @level unit (the writer's own hold; no terminal, no run files)
  * @testonly none
  */
@@ -180,4 +182,130 @@ test.each([
     draft("wezterm", "windows", { ...observed, assertionType: "query_reply", rawReplyRef: "r1" }, { r1: stored }),
   )
   expect(result.status).toBe(expected)
+})
+
+// The query goes out first and the DA1 sentinel after it, so a terminal that answers writes its
+// reply before the console host's DA1. Measured on Windows: ESC[?u answered ESC[?0u and OSC
+// 7501 answered its payload, each followed by the host's DA1, and both rows read "answered by
+// the Windows console host" though the criterion had matched. The console host does not answer
+// either query: in the conhost run it sends only its DA1 for both.
+test.each([
+  ["extensions.kitty-keyboard", "\u001b[?u\u001b[c", "\u001b[?0u", ["\u001b[?0u", "0"]],
+  [
+    "extensions.osc7501-query",
+    "\u001b]7501;?\u001b\\\u001b[c",
+    "\u001b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\u001b\\",
+    [
+      "\u001b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\u001b\\",
+      "states=idle,working,done,blocked,error:kinds=permission,question,auth",
+    ],
+  ],
+] as const)(
+  "a $0 reply that matched its own pattern before the host's DA1 stays Supported on Windows",
+  (featureId, sequence, answer, match) => {
+    const stored = JSON.stringify({ queries: [{ sequence, raw: `${answer}\u001b[?62;4;22;52c`, match }] })
+    const result = settled(
+      draft(
+        "wintty",
+        "windows",
+        { ...supported, featureId, assertionType: "query_reply", rawReplyRef: "r1" },
+        { r1: stored },
+      ),
+    )
+    expect(result.status).toBe("supported")
+  },
+)
+
+test("bytes before the host's DA1 that did not match the query's pattern are still the host's", () => {
+  const stored = JSON.stringify({
+    queries: [{ sequence: "\u001b[?u\u001b[c", raw: "\u001b[?0u\u001b[?62;4;22;52c", match: null }],
+  })
+  const result = settled(
+    draft(
+      "wintty",
+      "windows",
+      { ...supported, featureId: "extensions.kitty-keyboard", assertionType: "query_reply", rawReplyRef: "r1" },
+      { r1: stored },
+    ),
+  )
+  expect(result.status).toBe("probe-todo")
+  expect(result.reason).toBe(
+    "answered by the Windows console host (console host binary not recorded), not measured on the terminal",
+  )
+})
+
+test("a matched reply before the host's DA1 does not release an Unsupported row on Windows", () => {
+  const stored = JSON.stringify({
+    queries: [{ sequence: "\u001b[?u\u001b[c", raw: "\u001b[?0u\u001b[?62;4;22;52c", match: ["\u001b[?0u", "0"] }],
+  })
+  const result = settled(
+    draft(
+      "wintty",
+      "windows",
+      { ...unsupported, featureId: "extensions.kitty-keyboard", assertionType: "query_reply", rawReplyRef: "r1" },
+      { r1: stored },
+    ),
+  )
+  expect(result.status).toBe("probe-todo")
+  expect(result.reason).toBe(
+    "the terminal replied, but the Windows console host can still filter the feature's commands or response",
+  )
+})
+
+// The console host answers these queries itself, with a pattern-matching reply before its own
+// DA1: the conhost run records ESC[5n -> ESC[0n, ESC[>c -> ESC[>0;10;1c and more. A reply before
+// the DA1 to them is not evidence of the terminal, whatever the pattern says.
+test.each([
+  ["device.status-report", "\u001b[5n\u001b[c", "\u001b[0n\u001b[?61;1;6;7c", ["\u001b[0n"]],
+  ["device.secondary-da", "\u001b[>c\u001b[c", "\u001b[>0;10;1c\u001b[?61;1;6;7c", ["\u001b[>0;10;1c"]],
+] as const)("a $0 reply the console host answers itself stays held on Windows", (featureId, sequence, raw, match) => {
+  const stored = JSON.stringify({ queries: [{ sequence, raw, match }] })
+  const result = settled(
+    draft(
+      "wezterm",
+      "windows",
+      { ...supported, featureId, assertionType: "query_reply", rawReplyRef: "r1" },
+      { r1: stored },
+    ),
+  )
+  expect(result.status).toBe("probe-todo")
+  expect(result.reason).toBe(
+    "answered by the Windows console host (console host binary not recorded), not measured on the terminal",
+  )
+})
+
+test("an empty match list is not a matched reply on Windows", () => {
+  const stored = JSON.stringify({
+    queries: [{ sequence: "\u001b[?u\u001b[c", raw: "\u001b[?0u\u001b[?62;4;22;52c", match: [] }],
+  })
+  const result = settled(
+    draft(
+      "wintty",
+      "windows",
+      { ...supported, featureId: "extensions.kitty-keyboard", assertionType: "query_reply", rawReplyRef: "r1" },
+      { r1: stored },
+    ),
+  )
+  expect(result.status).toBe("probe-todo")
+  expect(result.reason).toBe(
+    "answered by the Windows console host (console host binary not recorded), not measured on the terminal",
+  )
+})
+
+test("a match that is not in the bytes before the host's DA1 is not credited on Windows", () => {
+  const stored = JSON.stringify({
+    queries: [{ sequence: "\u001b[?u\u001b[c", raw: "X\u001b[?62;4;22;52c", match: ["Y"] }],
+  })
+  const result = settled(
+    draft(
+      "wintty",
+      "windows",
+      { ...supported, featureId: "extensions.kitty-keyboard", assertionType: "query_reply", rawReplyRef: "r1" },
+      { r1: stored },
+    ),
+  )
+  expect(result.status).toBe("probe-todo")
+  expect(result.reason).toBe(
+    "answered by the Windows console host (console host binary not recorded), not measured on the terminal",
+  )
 })
