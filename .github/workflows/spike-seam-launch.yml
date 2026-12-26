@@ -1,0 +1,63 @@
+name: spike-seam-launch
+
+# THROWAWAY SPIKE, not part of the measurement. One question, answered with
+# evidence: with the seam-launch proof gate UNMODIFIED, does the PUBLISHED
+# rc.11 seam-debug build accept a seam op when it is started through
+# seam-launch on a GitHub Windows runner?
+#
+# The seam-armed measurement run (51893305657) refused every op with "this
+# instance was not started through seam-launch", because that workflow starts
+# Wintty.exe directly. This spike changes no gate. It builds the tool from the
+# overlay at the release commit (carried on this branch, since the release repo
+# is private and the runner's token is scoped here), so the SeamLaunchProof.cs
+# it links is the one compiled into the app, and it launches the app the way
+# the gate demands.
+#
+# It asks one read-only op (notification-info) and prints Wintty's reply.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      WINTTY_TAG: w1.0.0-rc.11
+      WINTTY_ASSET: wintty-1.0.0-rc.11-oss-seam-debug-win-x64.zip
+      WINTTY_SHA256: 1541e56d4899b75a97b7da943d755c280200301f5fe5b7576de7d50a71cbb158
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .spike
+          sparse-checkout-cone-mode: false
+
+      - name: Fetch the published seam-debug asset and verify its digest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/spike/app"
+          curl -fsSL -o "$RUNNER_TEMP/spike/app.zip" \
+            "https://github.com/deblasis/wintty/releases/download/${WINTTY_TAG}/${WINTTY_ASSET}"
+          actual="$(sha256sum "$RUNNER_TEMP/spike/app.zip" | cut -d' ' -f1)"
+          echo "asset sha256: $actual"
+          test "$actual" = "$WINTTY_SHA256"
+          powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$RUNNER_TEMP/spike/app.zip")' -DestinationPath '$(cygpath -w "$RUNNER_TEMP/spike/app")' -Force"
+          test -f "$RUNNER_TEMP/spike/app/Wintty.exe"
+          echo "app exe sha256: $(sha256sum "$RUNNER_TEMP/spike/app/Wintty.exe" | cut -d' ' -f1)"
+
+      - name: Launch through seam-launch and ask the seam for one op
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $spike = Join-Path $env:GITHUB_WORKSPACE '.spike'
+          # the script expects app/ beside it
+          $link = Join-Path $spike 'app'
+          if (-not (Test-Path $link)) { New-Item -ItemType Junction -Path $link -Target (Join-Path $env:RUNNER_TEMP 'spike/app') | Out-Null }
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $spike 'spike.ps1')
+          exit $LASTEXITCODE
