@@ -54,6 +54,7 @@ import {
   type TerminalBusReading,
 } from "./terminal-environment.ts"
 import { createDarwinClipboardAdapter } from "./darwin-clipboard.ts"
+import { createWindowsClipboardAdapter } from "./windows-clipboard.ts"
 import {
   clipboardReadDefault,
   createLinuxClipboardAdapter,
@@ -80,6 +81,7 @@ import {
   ALACRITTY_0_17_VIEWPORT_ROUTE,
   GHOSTTY_1_4_VIEWPORT_ROUTE,
   LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
+  WINTTY_WINDOWS_VIEWPORT_ROUTE,
   XTERM_411_VIEWPORT_ROUTE,
   ScrollbackReadingUnavailable,
   type InputFixture,
@@ -90,14 +92,17 @@ import {
 } from "@terminfo/probe-defs"
 import {
   readConsoleTitle,
+  readProcessImagePath,
   readWindowsConsoleGeometry,
   readWindowsConsoleIdentity,
   writeConsoleCellsRaw,
   writeConsoleTitle,
 } from "./windows-console-ffi.ts"
 import {
+  CONSOLE_HOST_IMAGES,
   consoleBufferOwner,
   consoleHostFromTable,
+  consoleHostsSharingImage,
   consoleIdentityMismatch,
   readWindowsConsoleCells,
   resolveConsoleHostIdentity,
@@ -121,13 +126,17 @@ import { GHOSTTY_1_4_VIEWPORT_ACTIONS, ghosttyOwnedCwd, ghosttyViewportInput } f
 import {
   HOSTED_WINDOWS_EXECUTABLE,
   hostedWindowsAppFromExecutablePath,
+  queryWindowsProcessExecutablePath,
   readWindowsProcessTable,
   requireHostedWindowsAppAncestor,
+  windowsCommBase,
   windowsProcessAncestry,
   type HostedWindowsApp,
   type HostedWindowsAppId,
+  type WindowsProcessRow,
 } from "./windows-process-ancestry.ts"
-import { loadKernel32 } from "./windows-kernel32.ts"
+import { launchRunIdMismatch, requireSingleProcessWithImage, type WindowsOwnedLaunch } from "./windows-owned-launch.ts"
+import { loadKernel32, type Kernel32 } from "./windows-kernel32.ts"
 import {
   assertOwnedTerminalWindow,
   createTerminalAppTabTitleReader,
@@ -144,11 +153,7 @@ import {
   type ProcessMarker,
 } from "./owned-process.ts"
 import { REX_GUI_EXECUTABLE_PATH, REX_SERVER_EXECUTABLE_SUFFIX, rexSessionName } from "./rex-session-launch.ts"
-import {
-  createLineRenditionTracker,
-  readWindowsTerminalRows,
-  readWindowsTerminalText,
-} from "./windows-terminal-text.ts"
+import { createLineRenditionTracker, readWindowsTerminalRows } from "./windows-terminal-text.ts"
 import {
   fenceWezTermText,
   paneTitleForFence,
@@ -178,6 +183,12 @@ export type GeometrySource =
  * WHICH read answered instead of naming the primary when the fallback did. */
 const WINDOWS_FFI_SOURCE = "GetConsoleScreenBufferInfo on the collector's own CONOUT$" as const
 const WINDOWS_MODE_CON_SOURCE = "`mode con` on the collector's own console" as const
+/**
+ * Wintty's UIA text provider caches the screen for this long ("Refreshed at most every 500ms",
+ * TerminalAutomationPeer; CachedValue). A stability pair spaced closer than this reads one stale
+ * snapshot twice and agrees with itself, so the arm spaces the pair beyond it.
+ */
+const WINTTY_TEXT_CACHE_MS = 500
 
 export type GeometryMeasurement =
   | {
@@ -782,6 +793,40 @@ export function linuxViewportKeys(subject: {
   // bottom-right corner (its overlay scrollbar), so the next calibration renewal refused the grid and every probe
   // after it (runs 2026-11-21T00-21-49Z and 00-34-20Z). A route returns only once that renewal is proven clean.
   return undefined
+}
+
+/**
+ * Hosted Windows Wintty's viewport steps: the fork's own defaults in its Windows keybind block
+ * (src/config/Config.zig:8974-8993 at 55ec9e8be3: scroll_to_top on ctrl+shift+Home, scroll_to_bottom on
+ * ctrl+shift+End, scroll_page_up on shift+Page_Up, scroll_page_down on shift+Page_Down), pressed through the
+ * app's test seam (`terminal-key`). Source, not a delivery proof: the held reader presses bottom and refuses
+ * when the frame does not come back. Decided from the qualified subject alone, before any input install, so a
+ * run without the seam keeps the route with its refusal instead of losing it.
+ */
+export const WINTTY_WINDOWS_VIEWPORT_KEYS: Readonly<Record<ViewportStep, string>> = Object.freeze({
+  pageUp: "shift+Page_Up",
+  pageDown: "shift+Page_Down",
+  top: "ctrl+shift+Home",
+  bottom: "ctrl+shift+End",
+})
+
+export function windowsViewportKeys(subject: {
+  readonly appId: string | undefined
+  readonly platform: string
+  readonly runId: string | undefined
+  readonly expectedLaunchRunId: string
+  readonly multiplexed: boolean
+}): { viewportKeys: NonNullable<OwnedTerminal["viewportKeys"]> } | undefined {
+  if (
+    subject.platform !== "windows" ||
+    subject.appId !== "wintty" ||
+    !subject.expectedLaunchRunId ||
+    subject.runId !== subject.expectedLaunchRunId ||
+    subject.multiplexed
+  ) {
+    return undefined
+  }
+  return { viewportKeys: { route: WINTTY_WINDOWS_VIEWPORT_ROUTE, keys: WINTTY_WINDOWS_VIEWPORT_KEYS } }
 }
 
 /**
@@ -1807,6 +1852,29 @@ async function readHostedGhosttySemanticCwd(input: {
   }
 }
 
+/**
+ * The buffer owner for the owned Windows arm. The hosted rule names the terminal's only
+ * console-host child. A terminal that starts more than one surface has more than one, and the
+ * rule refuses; that refusal then denies the ownership witness its read, though the read never
+ * uses the host's pid. So with several candidates the owner is named only when every one of them
+ * is proven to be the same image at the same path (`consoleHostsSharingImage`), which makes the
+ * citation identical whichever served this console. Anything else keeps the refusal, by name.
+ */
+function ownedConsoleHostLookup(
+  terminalPid: number,
+  table: readonly WindowsProcessRow[],
+  kernel: Kernel32,
+): ConsoleHostLookup {
+  // Only a child whose image is a console host is a candidate; the selection proves the rest.
+  const candidates = table.filter(
+    (row) =>
+      row.ppid === terminalPid &&
+      CONSOLE_HOST_IMAGES.some((image) => windowsCommBase(image) === windowsCommBase(row.comm)),
+  )
+  if (candidates.length <= 1) return consoleHostFromTable(terminalPid, table)
+  return consoleHostsSharingImage(candidates, (pid) => readProcessImagePath(pid, kernel))
+}
+
 /** The only path that registers a grant: platform validation, optional Linux fixture, then geometry. */
 export async function createOwnedTerminal(options: {
   captureRunId: string
@@ -1819,12 +1887,27 @@ export async function createOwnedTerminal(options: {
   darwinMux?: DarwinMuxInput
   /** Retain this outer collector's identity before the launcher attaches a mux. */
   darwinPreflight?: boolean
-  darwinHosted?: { receiptPath: string }
   windowsHosted?: { receiptPath: string }
+  /**
+   * The owned Windows arm: no receipt. The launch names the executable it started, and the arm
+   * measures the rest (the run id, the ancestry, the image, one instance). It claims only that this
+   * collector was started by that terminal; nothing about the machine.
+   */
+  windowsOwned?: { launch: WindowsOwnedLaunch }
   /** The collector's already-owned window capture, called before native semantic fixture restoration. */
   appSemanticCapture?: (featureId: string, phase: string) => Promise<unknown>
   /** The collector's one installed Darwin capture owner, bound after this terminal is constructed. */
   readDarwinTitle?: TermProbeSource["readTitle"]
+  /** The collector's one installed Windows capture owner, bound after this terminal is constructed. */
+  readWindowsTitle?: TermProbeSource["readTitle"]
+  /** The Windows Wintty seam's primary-screen history reader (bracketed/alt-screen scrollback rows). */
+  readWindowsScrollback?: TermProbeSource["getScrollback"]
+  /**
+   * Arms the Wintty seam's one-shot clipboard-read grant. Present only when the run drives an armed Wintty
+   * seam; it makes the hosted clipboard an ALLOW profile, so OSC 52 read rows run and cite the grant
+   * instead of staying gated on the shipped default (which asks).
+   */
+  grantWindowsClipboardRead?: () => Promise<void>
   /** Test seam for the 37257 Terminal.app tab-title read; production builds it from the owner assertion. */
   terminalAppTabTitle?: () => Promise<string>
 }): Promise<OwnedTerminal> {
@@ -1839,10 +1922,11 @@ export async function createOwnedTerminal(options: {
     darwinPreflight,
     darwinHosted,
     windowsHosted,
+    windowsOwned,
   } = options
   if (!/^[0-9a-f]{32}$/.test(captureRunId)) throw new Error("Invalid capture run ID for owned terminal")
   if (!/^[0-9a-f]{32}$/.test(expectedLaunchRunId)) throw new Error("Invalid launch run ID for owned terminal")
-  const armCount = [linux, terminalApp, processOwner, darwinHosted, windowsHosted].filter(Boolean).length
+  const armCount = [linux, terminalApp, processOwner, darwinHosted, windowsHosted, windowsOwned].filter(Boolean).length
   if (armCount !== 1) throw new Error("Owned terminal requires exactly one platform receipt")
   let binding: OutputBinding
   let hostedApp: HostedDarwinApp | undefined
@@ -2007,8 +2091,7 @@ export async function createOwnedTerminal(options: {
       maxBuffer: 256,
     }).trim()
     process.stderr.write(`Hosted Darwin measured ps -p 1 -o comm=: ${JSON.stringify(hostedPid1Comm)}\n`)
-  } else {
-    if (!windowsHosted) throw new Error("Owned terminal requires exactly one platform receipt")
+  } else if (windowsHosted) {
     if (process.platform !== "win32") throw new Error("Owned Windows hosted terminal requires Windows")
     const receipt = readDisposableReceipt(windowsHosted.receiptPath)
     if (receipt.kind !== "github-hosted-runner") {
@@ -2045,11 +2128,12 @@ export async function createOwnedTerminal(options: {
     )
     hostedAncestor = requireHostedWindowsAppAncestor(hostedWindowsApp.comm, windowsAncestry)
     // Classic conhost.exe is itself the console host (it does not spawn a second child host); every
-    // other hosted Windows terminal keeps the sibling table lookup (#39390, @cto 8abe5a30).
+    // other hosted Windows terminal uses the sibling table lookup (#39390, @cto 8abe5a30), naming
+    // one host only when every candidate is proven to be the same image at the same path.
     windowsConsoleHost =
       hostedWindowsApp.id === "conhost"
         ? { status: "named", host: { image: "conhost.exe", pid: hostedAncestor.pid, ppid: hostedAncestor.ppid } }
-        : consoleHostFromTable(hostedAncestor.pid, windowsTable)
+        : ownedConsoleHostLookup(hostedAncestor.pid, windowsTable, windowsKernel)
     process.stderr.write(
       `Hosted Windows console buffer owner: ${
         windowsConsoleHost.status === "named"
@@ -2060,6 +2144,75 @@ export async function createOwnedTerminal(options: {
     windowsConsoleIdentity = readWindowsConsoleIdentity(windowsKernel)
     binding = windowsHostedOutput(out, windowsConsoleIdentity)
     hostedReceiptSha256 = receipt.sha256
+  } else {
+    // The owned Windows arm. No receipt is read here, by design: the hosted arm's receipt claims a
+    // disposable VM, this machine is not one, and a run cannot be both arms at once.
+    if (!windowsOwned) throw new Error("Owned terminal requires exactly one platform receipt")
+    if (process.platform !== "win32") throw new Error("Owned Windows terminal requires Windows")
+    if (process.env.TERMINFO_DISPOSABLE_RECEIPT !== undefined) {
+      throw new Error("Owned Windows terminal refuses a run that also presents a disposable-ownership receipt")
+    }
+    const launch = windowsOwned.launch
+    // Fact 1: the terminal was started with THIS run's id. The launch script sets both variables.
+    const mismatch = launchRunIdMismatch(expectedLaunchRunId, process.env.WINTTY_TEST_RUN_ID)
+    if (mismatch !== undefined) throw new Error(`Owned Windows terminal: ${mismatch}`)
+    // The walk runs and PRINTS before anything is refused, as the hosted arm does, so a refusal
+    // still leaves the measured chain in the artifact.
+    windowsKernel = loadKernel32()
+    const windowsTable = readWindowsProcessTable(process, windowsKernel)
+    const windowsAncestry = windowsProcessAncestry(windowsTable, process.pid)
+    process.stderr.write(
+      `Owned Windows measured process ancestry: ${windowsAncestry.map((row) => `${String(row.pid)}:${row.comm}`).join(" <- ")}\n`,
+    )
+    // Fact 2: this collector descends from exactly one known terminal, and no second one.
+    const launched = hostedWindowsAppFromExecutablePath(launch.executablePath)
+    hostedWindowsApp = launched
+    hostedAncestor = requireHostedWindowsAppAncestor(launched.comm, windowsAncestry)
+    // Fact 3: the ancestor runs the image the launch named, read from the process, not from argv.
+    const ancestorImage = queryWindowsProcessExecutablePath(hostedAncestor.pid, windowsKernel)
+    if (win32.normalize(ancestorImage).toLowerCase() !== win32.normalize(launch.executablePath).toLowerCase()) {
+      throw new Error(
+        `Owned Windows terminal: the ancestor pid ${String(hostedAncestor.pid)} runs ${JSON.stringify(ancestorImage)}, not the launched ${JSON.stringify(launch.executablePath)}`,
+      )
+    }
+    // Fact 4: one instance of that image on the whole machine. The launch isolates one; a second
+    // means it did not, and then no process here can stand for "the" subject.
+    const instance = requireSingleProcessWithImage(windowsTable, launch.executablePath, (pid) => {
+      try {
+        return { pid, executablePath: queryWindowsProcessExecutablePath(pid, windowsKernel as never) }
+      } catch (error) {
+        throw new Error(
+          `Owned Windows terminal: cannot read the image path of pid ${String(pid)}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    })
+    if (instance.pid !== hostedAncestor.pid) {
+      throw new Error(
+        `Owned Windows terminal: the only instance of the launched image is pid ${String(instance.pid)}, but this collector descends from pid ${String(hostedAncestor.pid)}`,
+      )
+    }
+    if (launched.id === "wezterm") {
+      windowsWezTermExecutable = win32.join(win32.dirname(launch.executablePath), "wezterm.exe")
+    }
+    // The buffer owner. One console-host child of the terminal: that one, as the hosted arm does.
+    // More than one (Wintty starts two surfaces): the only-child rule refuses, and the refusal then
+    // denies the ownership witness its read. The read never uses the host's pid, so when every
+    // candidate is proven to be one image at one path, the citation is the same whichever served
+    // this console and one may be named without claiming which. Anything else still refuses.
+    windowsConsoleHost =
+      launched.id === "conhost"
+        ? { status: "named", host: { image: "conhost.exe", pid: hostedAncestor.pid, ppid: hostedAncestor.ppid } }
+        : ownedConsoleHostLookup(hostedAncestor.pid, windowsTable, windowsKernel)
+    process.stderr.write(
+      `Owned Windows console buffer owner: ${
+        windowsConsoleHost.status === "named"
+          ? `${windowsConsoleHost.host.image} (pid ${String(windowsConsoleHost.host.pid)}, parent ${String(windowsConsoleHost.host.ppid)})`
+          : `refused: ${windowsConsoleHost.reason}`
+      }\n`,
+    )
+    // Fact 5: the collector's own console, the same binding the hosted arm makes.
+    windowsConsoleIdentity = readWindowsConsoleIdentity(windowsKernel)
+    binding = windowsHostedOutput(out, windowsConsoleIdentity)
   }
   let clipboard: OwnedTerminal["clipboard"]
   const kittyOwner =
@@ -2114,6 +2267,28 @@ export async function createOwnedTerminal(options: {
             ? Promise.resolve()
             : Promise.reject(new Error("Darwin pasteboard read left Darwin")),
       })
+    } else if (windowsHosted && hostedWindowsApp?.id === "wintty") {
+      // The hosted Windows arm's disposable runner: a fresh github-hosted-runner clipboard holds
+      // nothing worth preserving, so the sentinel path is the whole fixture.
+      //
+      // Two profiles, decided by whether the run drives an armed Wintty seam:
+      //  - no seam: the fork's clipboard-read default is ask, so OSC 52 read rows stay gated (as on a
+      //    Linux default-profile run) and only OSC 52 write and the App's default paste action run;
+      //  - armed seam: grantRead answers the one clipboard-read prompt, so the adapter is an ALLOW
+      //    profile and the read rows run, citing the grant rather than the shipped default.
+      clipboard = await createWindowsClipboardAdapter({
+        appId: hostedWindowsApp.id,
+        disposableHost: { receiptKind: "github-hosted-runner" },
+        assertOwned: () =>
+          process.platform === "win32"
+            ? Promise.resolve()
+            : Promise.reject(new Error("Windows clipboard read left Windows")),
+        readDefault: {
+          posture: "ask",
+          source: 'wintty fork (ghostty) src/config/Config.zig:2584: "clipboard-read": ClipboardAccess = .ask',
+        },
+        ...(options.grantWindowsClipboardRead && { grantRead: options.grantWindowsClipboardRead }),
+      })
     }
     if (!clipboard && binding.platform === "darwin" && terminalApp) {
       // @cto 1c7e19df and @dev/3's REVISE: condition 4 is about the machine's SHARED pasteboard, so
@@ -2154,7 +2329,9 @@ export async function createOwnedTerminal(options: {
         ? undefined
         : clipboard && "readTitle" in clipboard
           ? clipboard.readTitle?.bind(clipboard)
-          : undefined
+          : binding.platform === "windows"
+            ? options.readWindowsTitle
+            : undefined
     // The mux's own stored OSC 9;4 progress (#44175 B6); only the tmux adapter installs one.
     const readMuxProgress =
       clipboard && "readMuxProgress" in clipboard ? clipboard.readMuxProgress?.bind(clipboard) : undefined
@@ -2537,6 +2714,7 @@ export async function createOwnedTerminal(options: {
         : undefined
     const readScrollback =
       clipboard?.getScrollback?.bind(clipboard) ??
+      options.readWindowsScrollback ??
       (linux && appClipboard && ownedAppId !== "wezterm"
         ? async () => {
             await appClipboard.assertOwned()
@@ -2589,17 +2767,32 @@ export async function createOwnedTerminal(options: {
         processOwnerAssertion: parseProcessOwnerAssertion(processOwner),
         ownerAssertionSource: "authenticated-admin-request",
       }),
-      ...(hostedWindowsApp && {
-        windowsHosted: {
-          appId: hostedWindowsApp.id,
-          ancestor: hostedAncestor,
-          // Which program's buffer a cell read returns, so the evidence can name it.
-          consoleHost: windowsConsoleHost?.status === "named" ? windowsConsoleHost.host : null,
-          consoleHostRefusal: windowsConsoleHost?.status === "refused" ? windowsConsoleHost.reason : null,
-          receiptKind: "github-hosted-runner",
-          receiptSha256: hostedReceiptSha256,
-        },
-      }),
+      ...(windowsHosted &&
+        hostedWindowsApp && {
+          windowsHosted: {
+            appId: hostedWindowsApp.id,
+            ancestor: hostedAncestor,
+            // Which program's buffer a cell read returns, so the evidence can name it.
+            consoleHost: windowsConsoleHost?.status === "named" ? windowsConsoleHost.host : null,
+            consoleHostRefusal: windowsConsoleHost?.status === "refused" ? windowsConsoleHost.reason : null,
+            receiptKind: "github-hosted-runner",
+            receiptSha256: hostedReceiptSha256,
+          },
+        }),
+      ...(windowsOwned &&
+        hostedWindowsApp && {
+          // An owned-host measurement. It names no receipt kind, because none was read: the launch
+          // proved the five facts below and claimed nothing about the machine.
+          windowsOwned: {
+            appId: hostedWindowsApp.id,
+            executablePath: windowsOwned.launch.executablePath,
+            ancestor: hostedAncestor,
+            launchRunId: expectedLaunchRunId,
+            instancePid: hostedAncestor.pid,
+            consoleHost: windowsConsoleHost?.status === "named" ? windowsConsoleHost.host : null,
+            consoleHostRefusal: windowsConsoleHost?.status === "refused" ? windowsConsoleHost.reason : null,
+          },
+        }),
       ...(hostedApp && {
         darwinHosted: {
           appId: hostedApp.id,
@@ -2619,14 +2812,28 @@ export async function createOwnedTerminal(options: {
     if (hostedApp === TERMINAL_APP_HOSTED && captureDirectory) {
       expectedWindowId = readTerminalLaunchWindowId(dirname(captureDirectory))
     }
-    // WT uses UIA; WezTerm's candidate uses the owned pane CLI. Both must pass the shared writer's
-    // mapping and host-ownership witnesses. Alacritty retains its explicitly unqualified host read.
-    const windowsTerminalPid = hostedWindowsApp?.id === "windows-terminal" ? hostedAncestor?.pid : undefined
+    // WT and Wintty use UIA; WezTerm's candidate uses the owned pane CLI. Both must pass the shared
+    // writer's mapping and host-ownership witnesses. Alacritty retains its explicitly unqualified host read.
+    const windowsTextApp =
+      hostedWindowsApp?.id === "windows-terminal"
+        ? "windows-terminal"
+        : hostedWindowsApp?.id === "wintty"
+          ? "wintty"
+          : undefined
+    const windowsTextClassName = windowsTextApp === "wintty" ? "TerminalControl" : "TermControl"
+    const windowsTextAppLabel = windowsTextApp === "wintty" ? "Wintty" : "Windows Terminal"
+    const windowsTerminalPid = windowsTextApp !== undefined ? hostedAncestor?.pid : undefined
     const wezTermExecutable = windowsWezTermExecutable
     const readOwnedWindowsRows =
       windowsTerminalPid !== undefined
         ? (geometry: { rows: number; cols: number }) =>
-            readWindowsTerminalRows({ pid: windowsTerminalPid, rows: geometry.rows })
+            readWindowsTerminalRows({
+              pid: windowsTerminalPid,
+              rows: geometry.rows,
+              className: windowsTextClassName,
+              appLabel: windowsTextAppLabel,
+              ...(windowsTextApp === "wintty" ? { settleGapMs: WINTTY_TEXT_CACHE_MS + 150 } : {}),
+            })
         : wezTermExecutable !== undefined
           ? (geometry: { rows: number; cols: number }) =>
               readWindowsWezTermRows({
@@ -2699,6 +2906,7 @@ export async function createOwnedTerminal(options: {
       ...(hostedWindowsApp?.id === "conhost" &&
         binding.platform === "windows" && { consoleWindow: binding.consoleIdentity }),
       ...(hostedApp?.captureChromeBand && { captureChromeBand: hostedApp.captureChromeBand }),
+      ...(hostedWindowsApp?.captureChromeBand && { captureChromeBand: hostedWindowsApp.captureChromeBand }),
       ...(hostedApp?.launchSettle && { launchSettle: hostedApp.launchSettle }),
       ...(hostedApp?.scrollbackUnavailable && { scrollbackUnavailable: hostedApp.scrollbackUnavailable }),
       // 34313: chosen here, from the qualified subject, BEFORE any input install, so a failed install keeps the
@@ -2718,6 +2926,15 @@ export async function createOwnedTerminal(options: {
         appId: ownedAppId,
         platform: binding.platform,
         targetVersion: process.env.TERMINFO_TARGET_VERSION,
+        runId: process.env.TERMINFO_RUN_ID,
+        expectedLaunchRunId,
+        multiplexed: muxAttachmentProof !== undefined,
+      }),
+      // Hosted Windows Wintty: its own default bindings through the seam's terminal-key (no launcher variable:
+      // the app id comes from the hosted Windows app table / the owned launch, resolved as hostedAppId above).
+      ...windowsViewportKeys({
+        appId: hostedAppId,
+        platform: binding.platform,
         runId: process.env.TERMINFO_RUN_ID,
         expectedLaunchRunId,
         multiplexed: muxAttachmentProof !== undefined,
@@ -3326,7 +3543,8 @@ export async function createOwnedTerminal(options: {
         },
       }),
       ...(windowsTerminalPid !== undefined && {
-        textRecipe: "windows-terminal-text-cells-v1" as const,
+        textRecipe:
+          windowsTextApp === "wintty" ? ("wintty-text-cells-v1" as const) : ("windows-terminal-text-cells-v1" as const),
         observeWrite: (written: string) => renditions?.observe(written),
         async readCells(): Promise<TerminalTextRead> {
           // The geometry read re-checks the live owner and the bound console before every frame.
@@ -3334,12 +3552,29 @@ export async function createOwnedTerminal(options: {
           if (geometry.status !== "measured") {
             return {
               status: "refused",
-              reason: `the Windows Terminal text read needs a measured grid: ${geometry.diagnostic}`,
+              reason: `the ${windowsTextAppLabel} text read needs a measured grid: ${geometry.diagnostic}`,
             }
           }
           const doubled = renditions?.refusal()
           if (doubled !== undefined) return { status: "refused", reason: doubled }
-          return readWindowsTerminalText({ pid: windowsTerminalPid, cols: geometry.cols, rows: geometry.rows })
+          // This process's own console buffer, the route the ownership witness already proves,
+          // not a window found by handle. Wintty runs the launch command twice; the clone that
+          // loses the lock exits at once and its surface shows Wintty's exit prompt. The window
+          // route cannot tell two same-sized surfaces apart and read the dead clone (run 23: the
+          // restored blank grid held "Process exited. Press any key to close the terminal.").
+          const host = await readConsoleHostCells()
+          if (host.status === "refused") return { status: "refused", reason: host.reason }
+          return {
+            status: "read",
+            app: windowsTextApp ?? "windows-terminal",
+            cells: {
+              cols: host.grid.cols,
+              rows: host.grid.rows,
+              text: host.grid.text,
+              paddedRows: [],
+              droppedLines: 0,
+            },
+          }
         },
       }),
       ...(readOwnedWindowsRows !== undefined && {

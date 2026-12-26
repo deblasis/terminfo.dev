@@ -74,6 +74,7 @@ import {
 } from "../tty.ts"
 import type { ClipboardTraceEvent, LinuxClipboardAdapter } from "../linux-clipboard.ts"
 import { createNotificationObserver, sendTerminalSideControl } from "../linux-notification.ts"
+import type { SeamNotificationObserverFactory } from "../windows-notification.ts"
 import { qualifyNotificationDefaults, qualifyOuterTerminalRecord } from "../notification-defaults.ts"
 import { createCallLog, readCallLog, withCallLog } from "viprobe"
 import { CAPTURE_BINDING_SUFFIX, captureBinding } from "@terminfo/probe-defs"
@@ -137,19 +138,33 @@ export function createTermProbeSource({
     randomUUID: () => globalThis.crypto.randomUUID(),
     write(text: string) {
       onWrite?.(text)
+      // Diagnostic, off unless TERMINFO_TRACE_WRITE_CELL names a "row;col" (CUP) address: prints the
+      // stack of every write that addresses that cell, to name which probe step blanked it.
+      const traceCell = process.env.TERMINFO_TRACE_WRITE_CELL
+      if (traceCell !== undefined && text.includes(`\x1b[${traceCell}H`)) {
+        process.stderr.write(
+          `TRACE_WRITE_CELL ${traceCell}: ${JSON.stringify(text).slice(0, 160)}\n${new Error("trace").stack ?? ""}\n`,
+        )
+      }
       writeTTY(text)
     },
     async queryCursorPosition() {
-      const result = await queryCursorPosition()
+      // A row's cursor-position query needs the DA1 sentinel like its other probes: without it the
+      // artifact cannot credit the reply to the terminal rather than the console host.
+      const result = await queryCursorPosition(process.env.TERMINFO_SENTINEL_FIRST === "1")
       if (!result) return null
       return { row: result[0], col: result[1] }
     },
-    measureRenderedWidth,
+    measureRenderedWidth: (text) => measureRenderedWidth(text, process.env.TERMINFO_SENTINEL_FIRST === "1"),
     query,
     queryOutcome,
-    queryWithSentinel,
-    queryWithSentinelOutcome,
-    queryMode,
+    queryWithSentinel: (sequence, pattern, timeoutMs) =>
+      queryWithSentinel(sequence, pattern, timeoutMs, process.env.TERMINFO_SENTINEL_FIRST === "1"),
+    // The rows opt in from the environment; the collector's own calibration does not, because a
+    // sentinel-first read waits its grace window every time and the calibration has a fixed budget.
+    queryWithSentinelOutcome: (sequence, pattern, timeoutMs) =>
+      queryWithSentinelOutcome(sequence, pattern, timeoutMs, undefined, process.env.TERMINFO_SENTINEL_FIRST === "1"),
+    queryMode: (modeNumber) => queryMode(modeNumber, process.env.TERMINFO_SENTINEL_FIRST === "1"),
     readInput: (pattern, timeoutMs = 1000, inject) => readResponse(pattern, timeoutMs, inject),
     readInjected: (pattern, timeoutMs, inject) => readInjectedOutcome(pattern, timeoutMs, inject),
     get cols() {
@@ -549,6 +564,15 @@ function clipboardGateRefusal(
       return `this run's Darwin pasteboard is bound to ${JSON.stringify(subject.id)} but the subject is a ${subject.kind}, and only an owned app takes a direct pasteboard route`
     }
   }
+  if (clipboard.pasteboard === "windows") {
+    const app = clipboard.pasteboardApp
+    if (app !== subject.id) {
+      return `this run's Windows clipboard belongs to ${app === undefined ? "no recorded app" : JSON.stringify(app)}, not to the run subject ${JSON.stringify(subject.id)}`
+    }
+    if (subject.kind !== "term" || subject.os !== "windows") {
+      return `this run's Windows clipboard is bound to ${JSON.stringify(subject.id)} but the subject is a ${subject.os} ${subject.kind}, and only an owned Windows app takes a direct clipboard route`
+    }
+  }
   return `this run's clipboard fixture (${JSON.stringify(clipboard.profile)} profile${clipboard.muxAttachmentProof ? `, mux ${clipboard.muxAttachmentProof.mux}` : ""}) does not admit this subject`
 }
 
@@ -587,6 +611,20 @@ const LINUX_PASTE_ROUTES: Readonly<Record<string, PasteRoute>> = {
     key: "shift+Insert",
     binding:
       "xterm 411 (xterm-411.tgz SHA256 969be283): charproc.c:15024, in VTInitTranslations, binds Shift<KeyPress>Insert to insert-selection(SELECT, CUT_BUFFER0); SELECT is PRIMARY under the default selectToClipboard false (xterm.man:5458)",
+  },
+}
+
+/**
+ * Windows Apps whose default paste action is reviewed. The hosted Windows arm has no OS key
+ * injection; the Wintty test seam delivers the chord to libghostty's own keybinding handler
+ * (`terminal-key`), so the key is the app's documented default binding.
+ */
+const WINDOWS_PASTE_ROUTES: Readonly<Record<string, PasteRoute>> = {
+  wintty: {
+    selection: "clipboard",
+    key: "ctrl+shift+v",
+    binding:
+      "wintty 1.0.0+55ec9e8be3 (ghostty fork): src/config/Config.zig:8497-8513 binds ctrl+shift+v (non-Darwin mods) to paste_from_clipboard with performable=true; src/Surface.zig:6893 performs it as a .paste clipboard request",
   },
 }
 
@@ -718,6 +756,8 @@ async function runProbeBatchInRun(
     }
     /** The subject owner's viewport route (34313); only the history rows read it, never the public input fixture. */
     viewportScroll?: ViewportScroll
+    /** Wintty hosted Windows: creates a fresh seam notification fixture for each desktop-notification row. */
+    windowsNotificationObserver?: SeamNotificationObserverFactory
     ownedTerminal?: OwnedTerminal
     /**
      * 34753: the response that asked for this run is gone. Checked between rows and never allowed to
@@ -1132,7 +1172,8 @@ async function runProbeBatchInRun(
     if (stopReason) {
       const pending = batch.results.find((result) => result.featureId === probe.id)
       if (!pending) throw new Error(`Native size stop ${probe.id} is outside initialized catalogue`)
-      const attempt = { scope: "none" as const }
+      // Decided at collection scope: the row was never sent, and probe-invalid requires a retained attempt.
+      const attempt = { scope: "collection" as const, startedAt: new Date().toISOString() }
       pending.status = "probe-invalid"
       pending.attempt = attempt
       pending.reason = stopReason
@@ -1445,6 +1486,14 @@ async function runProbeBatchInRun(
     // rather than letting a newer invalid attempt withdraw the good Kitty result.
     const muxPasteOutsideKitty =
       isVerifiedLinuxMux && PASTE_PROBE_IDS.has(probe.id) && options.subject?.outerTerminal !== "kitty"
+    const isDirectWindowsApp =
+      clipboard?.pasteboard === "windows" &&
+      options.subject?.kind === "term" &&
+      options.subject.os === "windows" &&
+      clipboard.pasteboardApp === options.subject.id &&
+      !clipboard.muxAttachmentProof
+    const windowsPasteRoute =
+      isDirectWindowsApp && PASTE_PROBE_IDS.has(probe.id) ? WINDOWS_PASTE_ROUTES[options.subject?.id ?? ""] : undefined
     if (muxPasteOutsideKitty) {
       probeSource.clipboardFixtureRefusal =
         `This ${options.subject?.id ?? "mux"} ran inside a terminal whose paste key this test doesn't know, ` +
@@ -1459,6 +1508,8 @@ async function runProbeBatchInRun(
         // prompt, and the row stays open (#44175, @cto 145a7517).
         (isDirectLinuxApp && probe.id === "extensions.osc52-read" && clipboard.readDefault?.posture === "deny") ||
         (directLinuxPasteRoute && PASTE_PROBE_IDS.has(probe.id)) ||
+        (isDirectWindowsApp && probe.id === "extensions.osc52-write") ||
+        (windowsPasteRoute && (probe.id === "extensions.clipboard-paste" || probe.id === "modes.bracketed-paste")) ||
         (isDirectDarwinApp &&
           (probe.id === "extensions.osc52-write" ||
             probe.id === "extensions.osc52-read" ||
@@ -1481,7 +1532,9 @@ async function runProbeBatchInRun(
           ? undefined
           : isVerifiedLinuxMux
             ? options.subject?.outerTerminal === "kitty" ? LINUX_PASTE_ROUTES.kitty : undefined
-            : LINUX_PASTE_ROUTES[options.subject?.id ?? ""]
+            : clipboard.pasteboard === "windows"
+              ? WINDOWS_PASTE_ROUTES[options.subject?.id ?? ""]
+              : LINUX_PASTE_ROUTES[options.subject?.id ?? ""]
       const missingPrimary = (): Promise<never> =>
         Promise.reject(new Error("Owned PRIMARY selection is absent from this run's clipboard receipt"))
       const transaction: typeof clipboard.withClipboardFixture =
@@ -1609,6 +1662,21 @@ async function runProbeBatchInRun(
         press: (step) => withTTYOperation(() => viewport.press(step), out, verify),
         ...(returnToBottom && { returnToBottom: () => withTTYOperation(returnToBottom, out, verify) }),
         ...(adoptHold && { adoptHold }),
+      }
+    }
+    if (
+      options.windowsNotificationObserver &&
+      (probe.id === "extensions.notifications" || probe.id === "extensions.osc777-notify")
+    ) {
+      const createObserver = options.windowsNotificationObserver
+      probeSource.withNotificationObserver = async (work) => {
+        if (verify) await verify()
+        const observer = await createObserver()
+        try {
+          return await work(observer.fixture)
+        } finally {
+          await observer.close()
+        }
       }
     }
     const notificationReceiptPath = process.env.TERMINFO_NOTIFICATION_FIXTURE_RECEIPT

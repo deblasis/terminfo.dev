@@ -96,7 +96,7 @@ import {
 } from "./capture-calibration.ts"
 import { collectTextQualification, recordTextQualificationTests } from "./text-qualification.ts"
 import { encodeFramePng, retain } from "./capture-core.ts"
-import { muxAttachmentConfigMatches, muxAttachmentVersionMatches } from "./disposable-receipt.ts"
+import { muxAttachmentConfigMatches, muxAttachmentVersionMatches, readDisposableReceipt } from "./disposable-receipt.ts"
 import { createLinuxInput } from "./linux-input.ts"
 import {
   buildDarwinInputHelper,
@@ -115,9 +115,13 @@ import {
   type ProcessOwnerAssertion,
   type TerminalAppOwnerAssertion,
 } from "./owned-terminal.ts"
+import { parseWindowsOwnedLaunch, WINDOWS_OWNED_LAUNCH_ENV } from "./windows-owned-launch.ts"
 import { cmuxHistoryEvidence } from "./cmux-history-record.ts"
 import type { ConsoleCellRead } from "./windows-console-cells.ts"
 import { installWindowsInput, WINDOWS_INPUT_ENV } from "./windows-input.ts"
+import { createInjectedInput } from "./input-fixture.ts"
+import { createSeamInputMechanism, seamTokenFromEnvironment } from "./windows-seam-input.ts"
+import { createSeamNotificationObserver, type SeamNotificationObserverFactory } from "./windows-notification.ts"
 import type { TerminalTextRead } from "./darwin-terminal-text.ts"
 import { holdLaunchSettle, stampMsAfterLaunchSettle } from "./launch-settle.ts"
 import {
@@ -160,6 +164,25 @@ function paintOutsideGridRefusal(error: unknown): (Error & CaptureCalibrationRef
     }
   }
   return undefined
+}
+
+/**
+ * Whether a calibration failure is a paint witness timeout, wherever it sits in the cause chain.
+ * The restore grid wraps a timeout in an `AggregateError` named `CaptureRestoreFailed` with the
+ * timeout as its `cause`, so a check of the outer name alone never sees it; the batch is then lost
+ * to a failure in the pixel route that its text and query rows never needed.
+ */
+export function isCapturePaintTimeout(error: unknown): boolean {
+  const seen = new Set<unknown>()
+  for (let current = error; current instanceof Error && !seen.has(current);) {
+    seen.add(current)
+    if (current.name === "CapturePaintTimeout") return true
+    if (current instanceof AggregateError) {
+      for (const nested of current.errors) if (isCapturePaintTimeout(nested)) return true
+    }
+    current = current.cause
+  }
+  return false
 }
 
 /**
@@ -593,7 +616,7 @@ export function frameUnavailableCapture(): ProbeCapture {
   }
 }
 
-type OwnedTerminalKind = "linux" | "terminalApp" | "process" | "darwinHosted" | "windowsHosted"
+type OwnedTerminalKind = "linux" | "terminalApp" | "process" | "darwinHosted" | "windowsHosted" | "windowsOwned"
 
 /**
  * The arms that carry a Darwin owner claim: one launcher-asserted window, re-proved here before any row is
@@ -698,11 +721,14 @@ function ownedTerminalKind(input: {
   /** TERMINFO_DISPOSABLE_RECEIPT: the hosted-runner receipt, which now names TWO arms — Darwin's
    * four Mac apps and the one Windows app — so the platform, not the variable, picks the arm. */
   hostedReceipt: string | undefined
+  /** TERMINFO_OWNED_WINDOWS_LAUNCH: the executable the measurement launch started. The owned
+   * Windows arm's whole input; it reads no receipt. */
+  ownedWindowsLaunch: string | undefined
   terminalAppOwner: unknown
   processOwner: unknown
   platform: NodeJS.Platform
 }): OwnedTerminalKind | undefined {
-  const { clipboardReceipt, hostedReceipt, terminalAppOwner, processOwner, platform } = input
+  const { clipboardReceipt, hostedReceipt, ownedWindowsLaunch, terminalAppOwner, processOwner, platform } = input
   const claims = [terminalAppOwner, processOwner].filter(Boolean).length
   if (claims > 1) {
     throw new Error("Collection cannot have more than one owner claim")
@@ -713,11 +739,17 @@ function ownedTerminalKind(input: {
   if (claims > 0 && hostedReceipt && (platform === "darwin" || platform === "win32")) {
     throw new Error("Collection cannot have both a Darwin claim owner and a hosted-runner owner")
   }
+  // A run is hosted OR owned, never both: the receipt claims a disposable machine and the owned
+  // launch claims a real one, and one artifact cannot say both.
+  if (hostedReceipt && ownedWindowsLaunch) {
+    throw new Error("Collection cannot have both a hosted-runner receipt and an owned Windows launch")
+  }
   if (clipboardReceipt) return "linux"
   if (terminalAppOwner) return "terminalApp"
   if (processOwner) return "process"
   if (platform === "darwin" && hostedReceipt) return "darwinHosted"
   if (platform === "win32" && hostedReceipt) return "windowsHosted"
+  if (platform === "win32" && ownedWindowsLaunch) return "windowsOwned"
   return undefined
 }
 
@@ -879,6 +911,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
     const kind = ownedTerminalKind({
       clipboardReceipt,
       hostedReceipt,
+      ownedWindowsLaunch: process.env[WINDOWS_OWNED_LAUNCH_ENV],
       terminalAppOwner: options.terminalAppOwner,
       processOwner: options.processOwner,
       platform: process.platform,
@@ -888,13 +921,15 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         "Darwin capture directory requires a verified hosted-runner receipt, owned process or Terminal.app owner",
       )
     }
-    // A hosted capture is a runner-owned terminal and a Darwin owned-process capture is an app the
-    // owner proof verified; neither is a controlled Linux run, so neither can supply Linux runtime
-    // provenance. macOS names darwinHosted, process or terminalApp; Windows names windowsHosted.
+    // A hosted capture is a runner-owned terminal, an owned Windows capture is a terminal this
+    // launch started, and a Darwin owned-process capture is an app the owner proof verified; none is
+    // a controlled Linux run, so none can supply Linux runtime provenance. macOS names darwinHosted,
+    // process or terminalApp; Windows names windowsHosted or windowsOwned.
     const nonLinuxCapture =
       Boolean(captureDirectory) &&
       (kind === "darwinHosted" ||
         kind === "windowsHosted" ||
+        kind === "windowsOwned" ||
         (isDarwinClaimKind(kind) && process.platform === "darwin"))
     const provenancePath = process.env.TERMINFO_RUNTIME_PROVENANCE
     const appSubject = {
@@ -1092,6 +1127,12 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
               return result.frame
             },
           })
+          process.stderr.write(
+            `text qualification: ${String(textQualification.grid.rows)}x${String(textQualification.grid.cols)}, ` +
+              `${textQualification.shapes
+                .map((shape) => (shape.reason === undefined ? `${shape.shape}=ok` : `${shape.shape}=${shape.reason}`))
+                .join("; ")}\n`,
+          )
         }
         // One qualification, called from exactly one of the two points.
         if (disposeQualifiedWindow) finishCapture = qualify
@@ -1447,6 +1488,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
               collectorLaunched:
                 kind === "darwinHosted" ||
                 kind === "windowsHosted" ||
+                kind === "windowsOwned" ||
                 // NOT terminalApp: that arm's value is unchanged by this head. The collector launches the
                 // process arm; Terminal.app is asserted, not launched, here (@cto fa402ac27).
                 (kind === "process" && process.platform === "darwin") ||
@@ -1585,6 +1627,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
                 collectorLaunched:
                   kind === "darwinHosted" ||
                   kind === "windowsHosted" ||
+                  kind === "windowsOwned" ||
                   (kind === "process" && process.platform === "darwin") ||
                   (process.platform === "linux" && kind === "linux"),
                 // Linux binds a resized window to the feature that requested the resize.
@@ -1675,7 +1718,15 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
             const darwinCommandFailure =
               process.platform === "darwin" && causes.some((cause) => cause.captureCommand !== undefined)
             const outsideRefusal = paintOutsideGridRefusal(error)
-            if (error.name !== "CaptureCalibrationRefused" && !darwinCommandFailure && outsideRefusal === undefined) {
+            // A paint timeout means the pixel oracle could not be established for this window. That is
+            // a refusal of the pixel route, which every pixel row names and the text/query rows do not
+            // need: losing the whole run to it discards rows the pixel route never touched.
+            if (
+              error.name !== "CaptureCalibrationRefused" &&
+              !isCapturePaintTimeout(error) &&
+              !darwinCommandFailure &&
+              outsideRefusal === undefined
+            ) {
               throw error
             }
             calibrationError = error
@@ -1926,6 +1977,14 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       if (darwinTitleRead !== read) throw new Error("Darwin window title capture owner changed during read")
       return title
     }
+    let windowsTitleRead: TermProbeSource["readTitle"]
+    const readWindowsTitle = async (): Promise<string> => {
+      const read = windowsTitleRead
+      if (!read) throw new Error("Windows window title read has no installed capture owner")
+      const title = await read()
+      if (windowsTitleRead !== read) throw new Error("Windows window title capture owner changed during read")
+      return title
+    }
     const installDarwinCapture = async (terminal: OwnedTerminal) => {
       darwinTitleRead = undefined
       const nativeEditorRead = ["cursor", "com.microsoft.VSCode"].includes(terminal.hostedAppId ?? "")
@@ -1983,6 +2042,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       )
     }
     const installWindowsCapture = async (terminal: OwnedTerminal) => {
+      windowsTitleRead = undefined
       if (!captureDirectory) {
         captureInstallationRefusal = `Verified ${kind} screenshot capture requires TERMINFO_CAPTURE_DIRECTORY to retain its evidence`
         return
@@ -1997,7 +2057,8 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         },
         onRetained,
       })
-      installPixelCapture(windowsCapture, undefined, undefined, windowsCapture.windowId)
+      windowsTitleRead = windowsCapture.readTitle
+      installPixelCapture(windowsCapture, undefined, terminal.captureChromeBand, windowsCapture.windowId)
     }
     if (captureDirectory && process.platform === "linux") {
       if (!executable) throw new Error("Configured Linux capture lacks measured executable")
@@ -2015,6 +2076,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       capture = frameUnavailableCapture()
     }
     let ownedTerminal: OwnedTerminal | undefined
+    let windowsNotificationObserver: SeamNotificationObserverFactory | undefined
     let clipboard: OwnedTerminal["clipboard"]
     let attachment: OwnedTerminal["muxAttachmentProof"]
     let batch: Awaited<ReturnType<typeof runProbeBatch>>
@@ -2133,16 +2195,58 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
             viewportKeys.input === undefined ? installed : { input: viewportKeys.input },
           )
         }
-      } else if (kind === "windowsHosted") {
-        if (!hostedReceipt) throw new Error("Owned Windows hosted terminal requires a github-hosted-runner receipt")
-        ownedTerminal = await createOwnedTerminal({
-          onRetained,
-          captureRunId,
-          out,
-          expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
-          windowsHosted: { receiptPath: hostedReceipt },
-        })
-        assertHostedIdentity(terminal.name, ownedTerminal, "Windows")
+      } else if (kind === "windowsHosted" || kind === "windowsOwned") {
+        // Both Windows arms install the same way; only the proof that built the owner differs.
+        // The Wintty seam is opt-in; when its token is present it serves both input rows and the
+        // primary-screen history reader, on one connection.
+        const winttySeamToken = seamTokenFromEnvironment(process.env)
+        let winttySeam: ReturnType<typeof createSeamInputMechanism> | undefined
+        if (kind === "windowsHosted") {
+          if (!hostedReceipt) throw new Error("Owned Windows hosted terminal requires a github-hosted-runner receipt")
+          ownedTerminal = await createOwnedTerminal({
+            onRetained,
+            captureRunId,
+            out,
+            expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
+            readWindowsTitle,
+            ...(winttySeamToken !== undefined && {
+              readWindowsScrollback: async () => {
+                if (winttySeam === undefined) throw new Error("the Wintty seam was not installed for this run")
+                return winttySeam.readScreenHistory()
+              },
+              // The seam answers Wintty's clipboard-read prompt, so the read rows run under a grant
+              // instead of staying gated on the shipped default. Forwarded to the seam built below.
+              grantWindowsClipboardRead: async () => {
+                if (winttySeam === undefined) throw new Error("the Wintty seam was not installed for this run")
+                await winttySeam.clipboardAnswer()
+              },
+            }),
+            windowsHosted: { receiptPath: hostedReceipt },
+          })
+        } else {
+          const launch = parseWindowsOwnedLaunch(process.env[WINDOWS_OWNED_LAUNCH_ENV])
+          if (!launch) {
+            throw new Error(
+              `${WINDOWS_OWNED_LAUNCH_ENV} must name the absolute path of the executable the launch started; an owned run cannot fall back to an unowned one`,
+            )
+          }
+          ownedTerminal = await createOwnedTerminal({
+            onRetained,
+            captureRunId,
+            out,
+            expectedLaunchRunId: process.env.TERMINFO_RUN_ID ?? "",
+            readWindowsTitle,
+            ...(winttySeamToken !== undefined && {
+              readWindowsScrollback: async () => {
+                if (winttySeam === undefined) throw new Error("the Wintty seam was not installed for this run")
+                return winttySeam.readScreenHistory()
+              },
+            }),
+            windowsOwned: { launch },
+          })
+        }
+        // The owned arm proved the launched image itself, so the subject it detected is that image.
+        if (kind === "windowsHosted") assertHostedIdentity(terminal.name, ownedTerminal, "Windows")
         if (ownedTerminal.hostedAppId === "alacritty" || ownedTerminal.hostedAppId === "conhost") {
           // #39551 (@cto bc2cf99e): Alacritty on Windows exposes no UIA TextPattern or IPC cell reader;
           // wire its verified owned window into the ONE pixel-capture + calibrateRaster seam. The
@@ -2150,11 +2254,58 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
           // program in the console (here powershell.exe) as that window's owner, not the measured
           // conhost.exe, so the run passes the window's handle into the census.
           await installWindowsCapture(ownedTerminal)
+        } else if (ownedTerminal.hostedAppId === "wintty") {
+          // Wintty exposes its own UIA TextPattern; install the cell read first so the text claims
+          // survive a pixel-capture refusal. The capture then replaces `capture` and keeps the text
+          // adapter for the rows that read cells.
+          installTextCapture(ownedTerminal)
+          try {
+            await installWindowsCapture(ownedTerminal)
+          } catch (error) {
+            process.stderr.write(
+              `wintty: the pixel capture was refused, so pixel probes keep their no-capture branch: ${error instanceof Error ? error.message : String(error)}\n`,
+            )
+          }
         } else {
           installTextCapture(ownedTerminal)
         }
         const windowsInput = await installWindowsHostedInput(ownedTerminal)
         if (windowsInput) input = windowsInput
+        // An owned or hosted Wintty arm can drive the app's own test seam: keys, clicks and the wheel
+        // through the real handlers, nothing focused, no OS input synthesized. Off unless the launcher
+        // armed the seam with a session token; the app refuses a weak one and gates the ops on the same
+        // input flag. A connect that fails surfaces as the probe's own refusal, never a silent pass.
+        if ((kind === "windowsOwned" || kind === "windowsHosted") && ownedTerminal.hostedAppId === "wintty") {
+          if (winttySeamToken !== undefined) {
+            winttySeam = createSeamInputMechanism({ token: winttySeamToken })
+            if (input === undefined) input = createInjectedInput(winttySeam, "test seam")
+            let launchLine: string | undefined
+            if (kind === "windowsHosted" && hostedReceipt) {
+              const receipt = readDisposableReceipt(hostedReceipt)
+              const appLaunch = receipt.appLaunch
+              if (appLaunch?.platform === "win32" && appLaunch.argv !== undefined) {
+                launchLine = appLaunch.argv.join(" ")
+              }
+            }
+            const seam = winttySeam
+            windowsNotificationObserver = () =>
+              createSeamNotificationObserver({
+                seam,
+                token: winttySeamToken,
+                ...(launchLine === undefined ? {} : { launchLine }),
+              })
+          }
+        }
+        // 34632: the Windows Wintty viewport route is its default bindings through the seam's terminal-key.
+        // Decided from the subject before input install, so a run without the seam keeps the route with its
+        // refusal and every press names the missing apparatus instead of falling back to no route.
+        const viewportKeys = ownedTerminal.viewportKeys
+        if (viewportKeys) {
+          viewportScroll = viewportScrollRoute(
+            viewportKeys,
+            input === undefined ? { refusal: "the Wintty test seam input was not installed for this run" } : { input },
+          )
+        }
       }
       clipboard = ownedTerminal?.clipboard
       attachment = ownedTerminal?.muxAttachmentProof
@@ -2400,6 +2551,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
                 ...(!textCapture && textCellsCapture && { textCellsCapture }),
                 ...(input && { input }),
                 ...(viewportScroll && { viewportScroll }),
+                ...(windowsNotificationObserver && { windowsNotificationObserver }),
                 ...(ownedTerminal && { ownedTerminal }),
                 ...(ownedTerminal?.observeWrite && { onWrite: ownedTerminal.observeWrite.bind(ownedTerminal) }),
                 ...(geometryCorroboration && { geometryCorroboration }),
@@ -2450,6 +2602,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       )
     } finally {
       darwinTitleRead = undefined
+      windowsTitleRead = undefined
       try {
         await ownedTerminal?.dispose()
       } finally {

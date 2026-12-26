@@ -474,6 +474,77 @@ it.each([
   }
 })
 
+// @failure The collector passes a Windows notification observer option but the batch never exposes it to the
+// two desktop-notification rows, or leaks the observer open after the row returns.
+// @level l1
+// @consumer serve.ts windowsHosted Wintty notification observer -> runProbeBatch -> liveNotificationProbe.
+it("installs the Windows notification fixture on both notification rows and closes it", async () => {
+  const ids = ["extensions.notifications", "extensions.osc777-notify"]
+  const probes = ids.map((id) => ALL_PROBES.find((probe) => probe.id === id)!)
+  const originals = probes.map((probe) => ({
+    term: probe.term,
+    termWrites: probe.termWrites,
+    termNeedsGeometry: probe.termNeedsGeometry,
+  }))
+  const fixture = {
+    control: { nonce: "control-nonce", id: 1 },
+    recordPath: "wintty-seam:notification-log",
+    deadlineMs: 100,
+    terminalBus: { state: "same" as const, reason: "same channel" },
+    profile: { state: "default" as const, reason: "default launch" },
+    cursor: () => 1,
+    readSince: () => ({ entries: [], problems: [] }),
+  }
+  let closed = 0
+  try {
+    for (const probe of probes) {
+      probe.termWrites = "query"
+      probe.termNeedsGeometry = false
+      probe.term = async (source) => {
+        expect(typeof source.withNotificationObserver, probe.id).toBe("function")
+        return await source.withNotificationObserver!(async (observed) => {
+          expect(observed.control).toEqual(fixture.control)
+          expect(observed.recordPath).toBe(fixture.recordPath)
+          expect(observed.terminalBus.state).toBe("same")
+          return {
+            pass: true,
+            response: "{}",
+            note: "fixture notification",
+            observation: { outcome: "supported", assertionType: "notification", note: "fixture" },
+            assertions: [
+              {
+                assertionType: "notification" as const,
+                kind: "positive" as const,
+                expected: "fixture notification",
+                observed: "fixture",
+              },
+            ],
+          }
+        })
+      }
+    }
+    const factory = vi.fn(async () => ({
+      fixture,
+      close: async () => {
+        closed += 1
+      },
+    }))
+    const batch = await runProbeBatch({
+      ids,
+      subject: { kind: "term", id: "wintty", os: "windows", version: "1.4.1" },
+      windowsNotificationObserver: factory,
+    })
+    expect(factory).toHaveBeenCalledTimes(2)
+    expect(closed).toBe(2)
+    for (const id of ids) {
+      const row = batch.results.find((result) => result.featureId === id)
+      expect(row?.status, `${id}: ${JSON.stringify(row)}`).toBe("supported")
+    }
+  } finally {
+    probes.forEach((probe, index) => Object.assign(probe, originals[index]))
+  }
+})
+
 // Exact-version routing is not covered by the generic map-consumption cases above.
 // @failure New versions inherit an audit, or an audited subject loses its declaration.
 it.each([
@@ -5154,6 +5225,7 @@ it("stops the batch when modes.deccolm leaves a different stty size", async () =
     expect(batch.results.find((result) => result.featureId === next.id)).toMatchObject({
       status: "probe-invalid",
       reason: "modes.deccolm left the terminal at 30x80; it started at 30x120",
+      attempt: { scope: "collection", startedAt: expect.any(String) },
     })
   } finally {
     deccolm.term = original.term
@@ -5193,7 +5265,7 @@ const defaultClipboardCases: Array<{
   attachedMux?: "tmux" | "screen"
   refuseWrite?: boolean
   nullMode2004?: boolean
-  pasteboard?: "darwin"
+  pasteboard?: "darwin" | "windows"
   /** The app the recorded pasteboard belongs to; defaults to the subject's own id. */
   pasteboardApp?: string
   /** The declined row must name these, instead of claiming the run had no fixture (#31741). */
@@ -5435,6 +5507,49 @@ const defaultClipboardCases: Array<{
     pasteboard: "darwin" as const,
     pasteboardApp: "cmux",
     expectRefusalNames: ["belongs to", "cmux", "not to the run subject", "iterm2"],
+    eligible: false,
+  },
+  {
+    name: "hosted windows OSC52 write under the producer's os spelling",
+    featureId: "extensions.osc52-write",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: true,
+  },
+  {
+    name: "hosted windows default paste through the seam's Ctrl+Shift+V",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: true,
+  },
+  {
+    name: "hosted windows bracketed-paste decides by the disposable paste effect read",
+    featureId: "modes.bracketed-paste",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: true,
+  },
+  {
+    name: "hosted windows default OSC52 read stays gated (clipboard-read asks by default)",
+    featureId: "extensions.osc52-read",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: false,
+  },
+  {
+    name: "hosted windows default OSC52 roundtrip stays gated (clipboard-read asks by default)",
+    featureId: "extensions.osc52-clipboard",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    eligible: false,
+  },
+  {
+    name: "hosted windows clipboard recorded for another app",
+    featureId: "extensions.osc52-write",
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    pasteboard: "windows" as const,
+    pasteboardApp: "alacritty",
+    expectRefusalNames: ["belongs to", "alacritty", "not to the run subject", "wintty"],
     eligible: false,
   },
   { name: "targetless receipt", targetless: true, eligible: false },
@@ -5722,6 +5837,80 @@ it.each(defaultClipboardCases)("keeps clipboard fixture routing scoped to $name"
   } else {
     expect(writes.join("")).not.toContain("\x1b]52;")
   }
+})
+
+// @failure The seam-granted Wintty clipboard read stays gated as if the app still asked, or runs but is reported
+// as the shipped default rather than naming the grant it ran under.
+// @level l1
+// @consumer serve.ts windowsHosted Wintty seam -> owned-terminal clipboard (grantRead) -> read gate -> liveClipboardProbe.
+it.each([
+  { featureId: "extensions.osc52-read", ids: ["extensions.osc52-read"] },
+  { featureId: "extensions.osc52-clipboard", ids: ["extensions.osc52-clipboard"] },
+])("runs the seam-granted hosted Windows $featureId under the allow profile", async ({ featureId, ids }) => {
+  verifiedBatchFixture()
+  const baseline = "owned windows baseline"
+  let clipboardText = baseline
+  const readProfile = { profile: "allow", setting: "seam:clipboard-answer (one OSC 52 read, Allow, not remembered)" }
+  process.stdout.write = ((text: string) => {
+    if (text === "\x1b[6n") {
+      process.stdin.emit("data", Buffer.from("\x1b[1;1R"))
+      return true
+    }
+    // The OSC 52 query is fenced by a DA1: answer the read with the independently written clipboard, then DA1.
+    if (text.includes("\x1b]52;c;?\x07")) {
+      process.stdin.emit("data", Buffer.from(`\x1b]52;c;${btoa(clipboardText)}\x07\x1b[?1;2c`))
+      return true
+    }
+    if (text.startsWith("\x1b]52;c;")) clipboardText = atob(/\x1b\]52;c;([^\x07]+)\x07/.exec(text)?.[1] ?? "")
+    return true
+  }) as typeof process.stdout.write
+  const clipboard: LinuxClipboardAdapter = {
+    profile: "allow",
+    pasteboard: "windows",
+    pasteboardApp: "wintty",
+    config: null,
+    permissions: "fixture",
+    summary: "{}",
+    assertOwned: async () => {},
+    dispose: async () => {},
+    withClipboardFixture: createClipboardTransaction(
+      baseline,
+      {
+        async readText(trace, kind, verify) {
+          await verify()
+          trace({ kind, at: new Date().toISOString(), length: clipboardText.length })
+          return clipboardText
+        },
+        async writeText(text, trace, kind, verify) {
+          await verify()
+          clipboardText = text
+          trace({ kind, at: new Date().toISOString(), length: text.length })
+        },
+      },
+      { writeDeadlineMs: 25, writePollMs: 5, readProfile },
+    ),
+  }
+  const batch = await runProbeBatch({
+    ids,
+    subject: { kind: "term", id: "wintty", os: "windows" },
+    captureRunId: "a".repeat(32),
+    ownedTerminal: { ...geometryOwner(measured(24, 80)), clipboard },
+  })
+  expect(
+    batch.results.find((result) => result.featureId === featureId),
+    JSON.stringify(batch.results),
+  ).toMatchObject({
+    status: "supported",
+  })
+  expect(batch.observations.find((item) => item.featureId === featureId)).toMatchObject({
+    outcome: "supported",
+    // Both rows are decided by the OSC 52 read reply: the roundtrip's write leg is only the prerequisite.
+    assertionType: "query_reply",
+  })
+  // The grant itself is recorded on the clipboard fixture, which serve.ts writes into the run
+  // (`collector.clipboardFixture`, from clipboard.summary); that the fixture carries the allow profile
+  // is asserted in windows-clipboard.test.ts. Here the claim is only the gate's: a granted read runs
+  // and is decided.
 })
 
 it("runs owned OSC 52 after pixels and retains timestamped independent clipboard operations", async () => {
@@ -7975,13 +8164,14 @@ it.each([
         expect(trace.writes).toEqual([])
         expect(qualification?.shapes.every((shape) => "reason" in shape)).toBe(true)
       } else {
-        expect(endingWrites.slice(-6)).toEqual([
+        expect(endingWrites.slice(-7)).toEqual([
           "\x1b[?7l",
           "\x1b[?25h",
           "\x1b[0m\x1b[2J\x1b[H",
           "\x1b[?25l",
           "\x1b[?25$p\x1b[c",
           "\x1b[?7$p\x1b[c",
+          "\x1b[3J",
         ])
       }
     } finally {
@@ -9854,6 +10044,57 @@ describe("34961: the rendered hold runs on the collector's own probe source", ()
       }
     },
   )
+})
+
+/**
+ * @failure The hosted Wintty run 49856386989 graded scrollback.alt-screen probe-invalid with "accessed undeclared or
+ *   unavailable terminal geometry" and an EMPTY raw reply: no writes, no queries. The App callback reads ctx.rows and
+ *   ctx.cols (the counts that decide the row) while its declaration sets no termNeedsGeometry, so the collector's own
+ *   source refuses before the probe reaches the terminal. Same class as 34961: a probe must declare the geometry it
+ *   reads. This is upstream's declaration, unchanged by our sync.
+ * @level l1
+ * @consumer scrollback.alt-screen App callback through the collector's own createTermProbeSource.
+ * @testonly none
+ */
+describe("scrollback.alt-screen declares the geometry its App callback reads", () => {
+  const definition = () => {
+    const probe = ALL_PROBES.find((item) => item.id === "scrollback.alt-screen")
+    if (!probe?.term) throw new Error("missing scrollback.alt-screen term callback")
+    return probe
+  }
+
+  it("reads ctx.rows / ctx.cols through the collector's source once the host measures a grid", async () => {
+    // The guard refuses two different things with one message: geometry a probe never declared, and geometry a
+    // declared probe was not given. This row is about the FIRST. Give the probe a measured grid, as the hosted
+    // arm does, and require that reading the grid is no longer a declaration fault. Drop termNeedsGeometry from
+    // the declaration and the same read throws, which is the defect seen in hosted run 49856386989.
+    const source = createTermProbeSource({
+      probe: definition(),
+      geometry: { rows: 24, cols: 80 },
+      utf8Decoding: async () => {
+        throw new Error("not read by this row")
+      },
+    })
+    expect(() => source.rows).not.toThrow()
+    expect(() => source.cols).not.toThrow()
+    expect(source.rows).toBe(24)
+    expect(source.cols).toBe(80)
+  })
+
+  it("still refuses a probe that reads geometry it never declared", () => {
+    // The discriminating half: the same read, on the same row, with the declaration removed. If this passes
+    // without the flag, the test above proves nothing about the flag.
+    const probe = definition()
+    const undeclared = { ...probe, termNeedsGeometry: undefined } as typeof probe
+    const source = createTermProbeSource({
+      probe: undeclared,
+      geometry: { rows: 24, cols: 80 },
+      utf8Decoding: async () => {
+        throw new Error("not read by this row")
+      },
+    })
+    expect(() => source.rows).toThrow(/accessed undeclared or unavailable terminal geometry/)
+  })
 })
 
 describe("iTerm2 Allow Terminal-Initiated Display modal prompt reason (#37678)", () => {

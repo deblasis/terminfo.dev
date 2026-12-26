@@ -14,6 +14,11 @@ import type {
 import type { CapturedFrame } from "./capture-core.ts"
 import type { TTYTraceMark } from "./tty.ts"
 
+/** How long to wait between two crops while a view is settling (ms). */
+export const HELD_SETTLE_MS = 80
+/** Most crops one settled read takes before its last two are judged as they stand. */
+export const HELD_SETTLE_SAMPLES = 8
+
 /** The settled grid one row's reads crop at: calibration's origin and cell, and the owned window. */
 export interface HeldViewportGeometry {
   readonly origin: { readonly x: number; readonly y: number }
@@ -41,6 +46,8 @@ export interface HeldViewportReaderOptions {
   readonly mark: () => TTYTraceMark | undefined
   readonly timeoutMs: number
   readonly now?: () => number
+  /** Gap between two crops while the screen settles (ms); defaults to HELD_SETTLE_MS. */
+  readonly settleMs?: number
 }
 
 interface Cropped {
@@ -148,6 +155,8 @@ export function createHeldViewportReader(options: HeldViewportReaderOptions): {
   const now = options.now ?? Date.now
   const references = new Map<string, Cropped>()
   let reads = 0
+  const settleMs = options.settleMs ?? HELD_SETTLE_MS
+  const settle = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
   /** One raw frame through the recorded route, cropped and digested from its own bytes. */
   const takeCrop = async (
     label: string,
@@ -197,7 +206,18 @@ export function createHeldViewportReader(options: HeldViewportReaderOptions): {
       return { status: "unavailable", reason: "capture-failed", detail: "no calibrated origin is settled for this row" }
     }
     try {
-      const cropped = await takeCrop(`${label}: reference`, geometry, "control", now() + options.timeoutMs)
+      const deadline = now() + options.timeoutMs
+      let cropped = await takeCrop(`${label}: reference`, geometry, "control", deadline)
+      for (let sample = 2; sample <= HELD_SETTLE_SAMPLES; sample++) {
+        if (now() > deadline) break
+        await settle(settleMs)
+        const next = await takeCrop(`${label}: reference (settle ${sample})`, geometry, "control", deadline)
+        if (next.frame.regionDigest === cropped.frame.regionDigest) {
+          cropped = next
+          break
+        }
+        cropped = next
+      }
       references.set(cropped.frame.ref, cropped)
       return { status: "reference", frame: cropped.frame }
     } catch (error) {
@@ -230,6 +250,23 @@ export function createHeldViewportReader(options: HeldViewportReaderOptions): {
       const cropped = await takeCrop(`${label}: ${step}`, geometry, role, deadline)
       frames.push(cropped.frame)
       return cropped
+    }
+    // A raw capture can land before the app has painted the write or key that preceded it (Wintty's
+    // PrintWindow is fast enough to race the renderer thread). Re-crop after a short settle until two
+    // consecutive crops agree; the sample budget bounds it and a live deadline still stops it early.
+    const cropSettled = async (
+      step: string,
+      geometry: HeldViewportGeometry,
+      role: ObservationFrame["role"] = "control",
+    ): Promise<Cropped> => {
+      let previous = await crop(step, geometry, role)
+      for (let sample = 2; sample <= HELD_SETTLE_SAMPLES; sample++) {
+        await settle(settleMs)
+        const next = await crop(`${step} (settle ${sample})`, geometry, role)
+        if (next.frame.regionDigest === previous.frame.regionDigest) return next
+        previous = next
+      }
+      return previous
     }
     const opening = options.mark()
     if (!opening) return unavailable("no-trace-scope", "the read ran outside a live row's TTY trace")
@@ -264,7 +301,7 @@ export function createHeldViewportReader(options: HeldViewportReaderOptions): {
         b0 = known
         frames.push(b0.frame)
       } else {
-        b0 = await crop("bottom reference before the hold", geometry)
+        b0 = await cropSettled("bottom reference before the hold", geometry)
         references.set(b0.frame.ref, b0)
       }
       const m0 = options.mark()
@@ -283,8 +320,16 @@ export function createHeldViewportReader(options: HeldViewportReaderOptions): {
           throw new Stop("route-rejected", cause instanceof Error ? cause.message : String(cause))
         }
       }
-      const first = await crop("held crop 1", geometry, "target")
-      const second = await crop("held crop 2", geometry, "target")
+      const heldSamples: Cropped[] = [await crop("held crop 1", geometry, "target")]
+      for (let sample = 2; sample <= HELD_SETTLE_SAMPLES; sample++) {
+        await settle(settleMs)
+        heldSamples.push(await crop(`held crop ${sample}`, geometry, "target"))
+        const last = heldSamples.at(-1)!
+        const prior = heldSamples.at(-2)!
+        if (last.frame.regionDigest === prior.frame.regionDigest) break
+      }
+      const first = heldSamples.at(-2) ?? heldSamples[0]!
+      const second = heldSamples.at(-1)!
       const m1 = options.mark()
       if (!m1 || m1.abandoned) throw new Stop("trace-abandoned", "the row was abandoned at its wall")
       if (m1.unsettled > 0) {
@@ -313,7 +358,7 @@ export function createHeldViewportReader(options: HeldViewportReaderOptions): {
         throw new Stop("route-rejected", cause instanceof Error ? cause.message : String(cause))
       }
       if (typeof shift === "string") throw new Stop("no-unique-shift", shift)
-      const b1 = await crop("bottom reference after the hold", geometry)
+      const b1 = await cropSettled("bottom reference after the hold", geometry)
       references.set(b1.frame.ref, b1)
       if (b1.frame.regionDigest !== b0.frame.regionDigest) {
         throw new Stop("reference-mismatch", "the bottom did not come back to the reference taken before the hold")
