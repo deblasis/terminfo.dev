@@ -544,9 +544,11 @@ jobs:
                   exit 1
                 fi
                 WINTTY_SEAM_TOKEN="$(node -e "process.stdout.write(require('node:crypto').randomBytes(16).toString('hex'))")"
-                WINTTY_IDENTITY="$(jq -cn --arg scenario 'terminfo hosted measurement' --arg owner 'deblasis/terminfo.dev' '{v:1, scenario:$scenario, owner:$owner, role:"under-test", row:"shown", tier:"oss", verdict:"pending"}')"
+                # node, not jq: the runner's jq rejects the combined -cn flag (run 51914042811,
+                # "jq: Unknown option -N"). node is already how the token and run id are made.
+                WINTTY_IDENTITY="$(node -e 'process.stdout.write(JSON.stringify({v:1, scenario:"terminfo hosted measurement", owner:"deblasis/terminfo.dev", role:"under-test", row:"shown", tier:"oss", verdict:"pending"}))')"
                 WINTTY_SEAM_ARGS=(WINTTY_TEST_SEAM="$WINTTY_SEAM_TOKEN" WINTTY_TEST_SEAM_INPUT=1 WINTTY_TEST_IDENTITY="$WINTTY_IDENTITY")
-                WINTTY_APP_ARGS_JSON="$(jq -cn '$ARGS.positional' --args "${APP_ARGV[@]:1}")"
+                WINTTY_APP_ARGS_JSON="$(node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' -- "${APP_ARGV[@]:1}")"
                 WINTTY_LAUNCH=(pwsh -NoProfile -ExecutionPolicy Bypass -File "$APPARATUS/scripts/wintty-seam-launch.ps1" -Launcher "$(cygpath -w "$WINTTY_SEAM_LAUNCHER")" -Exe "$(cygpath -w "$RUNNER_TEMP/wintty/Wintty.exe")" -AppArgsJson "$WINTTY_APP_ARGS_JSON")
               fi
               env \
