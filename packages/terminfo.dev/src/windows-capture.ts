@@ -65,6 +65,8 @@ export interface Win32CaptureOs {
    * name, and rects.
    */
   enumerateOwnedWindows(appPid: number, consoleHwnd?: bigint): Win32CaptureWindow[]
+  /** `hwnd`'s current window title via `GetWindowTextW`; an empty title is a real reading. */
+  windowTitle(hwnd: bigint): string
   /**
    * Capture `hwnd`'s client area via `PrintWindow(hwnd, hdcMem, PW_CLIENTONLY | PW_RENDERFULLCONTENT)`
    * and return raw top-down 32bpp BGRA bytes (`width * height * 4`). Throws loudly on any Win32 failure.
@@ -97,6 +99,8 @@ interface CaptureUser32Symbols {
   GetWindowRect: Win32NumFn
   GetDpiForWindow: Win32NumFn
   GetClassNameW: Win32NumFn
+  GetWindowTextLengthW: Win32NumFn
+  GetWindowTextW: Win32NumFn
   GetDC: Win32HandleFn
   ReleaseDC: Win32NumFn
   PrintWindow: Win32NumFn
@@ -134,6 +138,8 @@ export function windowsCaptureUser32Declaration(types: {
     GetWindowRect: { args: [types.u64, types.ptr], returns: types.i32 },
     GetDpiForWindow: { args: [types.u64], returns: types.u32 },
     GetClassNameW: { args: [types.u64, types.ptr, types.i32], returns: types.i32 },
+    GetWindowTextLengthW: { args: [types.u64], returns: types.i32 },
+    GetWindowTextW: { args: [types.u64, types.ptr, types.i32], returns: types.i32 },
     GetDC: { args: [types.u64], returns: types.u64 },
     ReleaseDC: { args: [types.u64, types.u64], returns: types.i32 },
     PrintWindow: { args: [types.u64, types.u64, types.u32], returns: types.i32 },
@@ -322,6 +328,60 @@ export function selectWindowsCaptureWindow(
   return { selected, ownedWindows }
 }
 
+/**
+ * How long an install waits for a second visible window to leave before it refuses, and how
+ * often it looks. A startup splash is destroyed, not hidden: hosted run 49680165943 refused
+ * with a visible `WinttySplash` (768x519) beside the visible main window, and all 1162 capture
+ * censuses of run 49681197554 contain no splash at all. The bound is a ceiling, not a delay:
+ * one window at the first look returns at once.
+ */
+export const WINDOWS_CAPTURE_SETTLE_MS = 5000
+const WINDOWS_CAPTURE_SETTLE_POLL_MS = 100
+
+/**
+ * Select the capture window, waiting out a startup window that is still up. Only the
+ * "more than one candidate" refusal is retried: zero windows, an unusable expected HWND and an
+ * invalid DPI are failures the wait cannot mend, and they surface at once with the selector's
+ * own wording. The returned wait is what the clock did, for the install line to report.
+ */
+export async function settleWindowsCaptureCensus(
+  winOs: Pick<Win32CaptureOs, "enumerateOwnedWindows">,
+  appPid: number,
+  expectedHwnd: bigint | undefined,
+  consoleHwnd: bigint | undefined,
+  settleMs: number | undefined,
+): Promise<{ census: Win32WindowCensus; settledMs: number; enumerations: number }> {
+  const ceiling = settleMs ?? WINDOWS_CAPTURE_SETTLE_MS
+  const started = performance.now()
+  for (let enumerations = 1; ; enumerations++) {
+    let failure: unknown
+    try {
+      const census = selectWindowsCaptureWindow(
+        winOs.enumerateOwnedWindows(appPid, consoleHwnd),
+        appPid,
+        expectedHwnd,
+        consoleHwnd,
+      )
+      return { census, settledMs: Math.round(performance.now() - started), enumerations }
+    } catch (error) {
+      failure = error
+    }
+    const elapsed = performance.now() - started
+    if (!(failure instanceof Error) || !RIVALS_REFUSAL.test(failure.message) || elapsed >= ceiling) {
+      throw failure
+    }
+    await new Promise<void>((resolve) =>
+      setTimeout(resolve, Math.min(WINDOWS_CAPTURE_SETTLE_POLL_MS, ceiling - elapsed)),
+    )
+  }
+}
+
+/**
+ * The selector's own "N candidates" refusal for N > 1. Its message names every owned window, so
+ * the refusal that survives the wait still says what was beside the main window.
+ */
+const RIVALS_REFUSAL = /requires one owned visible non-zero-client window .*found (?:[2-9]|[1-9][0-9]+) candidates/
+
 function resolveBunFfi(): FfiModule {
   const mod =
     typeof process.getBuiltinModule === "function"
@@ -431,6 +491,20 @@ export function loadWin32CaptureOs(): Win32CaptureOs {
       return results
     },
 
+    windowTitle(hwnd: bigint): string {
+      const chars = user32.GetWindowTextLengthW(handle(hwnd))
+      const capacity = chars + 1
+      const buf = new Uint8Array(capacity * 2)
+      const copied = user32.GetWindowTextW(handle(hwnd), ptr(buf), num(capacity))
+      if (chars < 0 || copied < 0 || (copied === 0 && chars > 0)) {
+        throw new Error(
+          `Windows capture: GetWindowTextW failed for ${formatHwnd(hwnd)} ` +
+            `(GetLastError ${String(kernel32.GetLastError())}); length was ${String(chars)}`,
+        )
+      }
+      return copied === 0 ? "" : new TextDecoder("utf-16le").decode(buf.subarray(0, copied * 2))
+    },
+
     captureClientBgra(hwnd: bigint, width: number, height: number): Uint8Array {
       const bmi = encodeBitmapInfoHeader(width, height)
       // Use the desktop screen DC (0n) to build the compatible bitmap, matching spike run 46296222836
@@ -511,11 +585,17 @@ export async function createWindowsCapture(
     os,
     assertTerminalOwned,
     ensureVtOutput,
+    settleMs,
     onRetained,
   }: {
     appPid: number
     /** Classic conhost only: the console window this run is bound to, which Windows may name as owned by another process. */
     consoleHwnd?: bigint
+    /**
+     * How long to wait for a startup window still beside the main one to leave, before the install
+     * refuses. Defaults to WINDOWS_CAPTURE_SETTLE_MS; a test passes a short one so it never sleeps.
+     */
+    settleMs?: number
     /** Override for L1 tests; production loads user32/gdi32 via bun:ffi. */
     os?: Win32CaptureOs
     /** Re-verifies bound terminal/console ownership before install and every capture. */
@@ -531,19 +611,21 @@ export async function createWindowsCapture(
   const winOs = os ?? loadWin32CaptureOs()
   await assertTerminalOwned?.()
   const vtMode = await (ensureVtOutput ?? (os ? undefined : ensureWindowsVirtualTerminalOutput))?.()
-  const installed = selectWindowsCaptureWindow(
-    winOs.enumerateOwnedWindows(appPid, consoleHwnd),
-    appPid,
-    consoleHwnd,
-    consoleHwnd,
-  )
+  const {
+    census: installed,
+    settledMs,
+    enumerations,
+  } = await settleWindowsCaptureCensus(winOs, appPid, consoleHwnd, consoleHwnd, settleMs)
   const target = installed.selected.window
   const windowId = formatHwnd(target.hwnd)
+  // The wait is reported only when one was needed, with what the clock did: a reader of a
+  // slow install needs the elapsed time, not the ceiling (@cto 34261).
+  const settled = enumerations > 1 ? ` settledMs=${settledMs} enumerations=${enumerations}` : ""
   if (vtMode !== undefined) {
     process.stderr.write(
       `Windows capture installed: hwnd=${windowId} client=${target.client.width}x${target.client.height} ` +
         `dpi=${target.dpi} stdoutIsTTY=${String(Boolean(process.stdout.isTTY))} ` +
-        `conoutMode=0x${vtMode.before.toString(16)}->0x${vtMode.after.toString(16)}\n`,
+        `conoutMode=0x${vtMode.before.toString(16)}->0x${vtMode.after.toString(16)}${settled}\n`,
     )
   }
   mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -642,10 +724,21 @@ export async function createWindowsCapture(
     return { decoded, result }
   }
 
+  const readTitle = async (): Promise<string> => {
+    const still = winOs.enumerateOwnedWindows(appPid, consoleHwnd).find((row) => row.hwnd === target.hwnd)
+    if (!still) {
+      throw new Error(
+        `Windows title read: window ${windowId} is no longer a top-level window owned by pid ${String(appPid)}`,
+      )
+    }
+    return winOs.windowTitle(target.hwnd)
+  }
+
   return {
     capture,
     captureRaw,
     windowId,
     writesDuringSettle: false,
+    readTitle,
   }
 }

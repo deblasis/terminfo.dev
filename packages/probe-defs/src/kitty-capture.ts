@@ -407,6 +407,55 @@ export async function sampleKittyPlayback<F extends { readonly regionDigest?: st
   }
 }
 
+/** The most whole-window captures one redraw control takes, the first included. */
+export const KITTY_REDRAW_SAMPLES = 5
+
+/** The settle wait before re-sampling a redraw pair: a capture that landed before the app repainted. */
+export const KITTY_REDRAW_SETTLE_MS = 80
+
+/** A redraw read: the pair the decision table compares (the first capture and the first that differed). */
+export interface KittyRedrawRead<F> {
+  readonly pair: KittyDigestPair
+  /** Every capture taken, in order. */
+  readonly samples: readonly F[]
+}
+
+/**
+ * Sample the redraw control (49680165943's sibling): capture the whole window, and capture it again until
+ * its whole-window digest differs from the first, a capture has no such digest, or KITTY_REDRAW_SAMPLES
+ * captures were taken.
+ *
+ * A whole-window capture's digest is the SHA-256 of every raw pixel, and the app repaints on its own
+ * schedule. One capture taken straight after the write can land before the paint and return the screen as
+ * it was: hosted run 49678035257 read the steady screen twice across a glyph write and refused a row the
+ * terminal supports. The settle wait between samples gives the paint time to land; a paint that shows on
+ * the first second capture costs nothing.
+ */
+export async function sampleKittyRedraw<F extends { readonly pixelsDigest?: string | undefined }>(io: {
+  readonly shoot: (index: number) => Promise<F>
+  /** The write the control is about: runs once, between the first capture and the second. */
+  readonly between: () => Promise<void>
+  readonly wait: (ms: number) => Promise<void>
+}): Promise<KittyRedrawRead<F>> {
+  const first = await io.shoot(0)
+  const samples: F[] = [first]
+  await io.between()
+  // The second capture follows the write at once: a paint that has already landed is seen now.
+  let last = await io.shoot(samples.length)
+  samples.push(last)
+  // Only a pair that agrees is re-sampled, after a settle wait, because a capture can land before the repaint.
+  while (
+    samples.length < KITTY_REDRAW_SAMPLES &&
+    last.pixelsDigest !== undefined &&
+    last.pixelsDigest === first.pixelsDigest
+  ) {
+    await io.wait(KITTY_REDRAW_SETTLE_MS)
+    last = await io.shoot(samples.length)
+    samples.push(last)
+  }
+  return { pair: [first.pixelsDigest, last.pixelsDigest], samples }
+}
+
 function pairNames(pair: KittyDigestPair): string {
   return `${pair[0] ?? "none"}/${pair[1] ?? "none"}`
 }
