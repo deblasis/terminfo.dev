@@ -12,15 +12,23 @@ import {
 const DA1_QUERY = "\u001b[c"
 const DA1_REPLY = /\u001b\[\?[0-9;]*c/u
 
-function replySource(sequence: string, reply: string): "host" | "terminal" | "none" {
+function replySource(sequence: string, reply: string, matched = false): "host" | "terminal" | "none" {
   // The sentinel may be sent after the query (the historical order) or before it: the trace records
   // the bytes actually written, so which end carries DA1 depends on that choice. Either way, a DA1
   // answer at byte 0 with the query's reply after it is the terminal's reply.
+  //
+  // The kitty keyboard flag query and OSC 7501 keep the sentinel after (sentinelFirstAllowed):
+  // a DA1 in front breaks their parsers, and OSC 7501's spec puts its reply before the DA1. The
+  // terminal answers first and the host's DA1 follows, so the reply is terminal answer + DA1.
+  // A DA1 answer after other bytes in that order is credited to the terminal when the query's own
+  // pattern matched (match): measured on Wintty, run 51853303771, ESC[?u ESC[c answered
+  // ESC[?0u ESC[?62;4;22;52c and OSC 7501 answered its payload then the same DA1. Without a
+  // match those bytes are not the query's answer and the row stays the host's.
   const carriesSentinel =
     sequence !== DA1_QUERY && (sequence.endsWith(DA1_QUERY) || sequence.startsWith(DA1_QUERY))
   const da1 = carriesSentinel ? DA1_REPLY.exec(reply) : null
   if (da1 === null) return reply === "" ? "none" : "host"
-  if (da1.index > 0) return "host"
+  if (da1.index > 0) return matched && sequence.endsWith(DA1_QUERY) ? "terminal" : "host"
   return da1.index + da1[0].length < reply.length ? "terminal" : "none"
 }
 
@@ -81,11 +89,11 @@ function consoleHostHold(
   }
   const sources = Array.isArray(queries)
     ? queries.map((query: unknown, index) => {
-        const { sequence, raw } = (query ?? {}) as { sequence?: unknown; raw?: unknown }
+        const { sequence, raw, match } = (query ?? {}) as { sequence?: unknown; raw?: unknown; match?: unknown }
         if (typeof sequence !== "string" || (raw !== undefined && typeof raw !== "string")) {
           throw new Error(`Run ${run.runId}: ${cell.featureId} query ${index} has no readable sequence and reply`)
         }
-        return replySource(sequence, raw ?? "")
+        return replySource(sequence, raw ?? "", Array.isArray(match))
       })
     : [replySource("", stored)]
   if (sources.every((source) => source === "terminal")) return undefined
