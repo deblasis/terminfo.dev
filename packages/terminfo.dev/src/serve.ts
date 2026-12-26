@@ -163,6 +163,25 @@ function paintOutsideGridRefusal(error: unknown): (Error & CaptureCalibrationRef
 }
 
 /**
+ * Whether a calibration failure is a paint witness timeout, wherever it sits in the cause chain.
+ * The restore grid wraps a timeout in an `AggregateError` named `CaptureRestoreFailed` with the
+ * timeout as its `cause`, so a check of the outer name alone never sees it; the batch is then lost
+ * to a failure in the pixel route that its text and query rows never needed.
+ */
+export function isCapturePaintTimeout(error: unknown): boolean {
+  const seen = new Set<unknown>()
+  for (let current = error; current instanceof Error && !seen.has(current);) {
+    seen.add(current)
+    if (current.name === "CapturePaintTimeout") return true
+    if (current instanceof AggregateError) {
+      for (const nested of current.errors) if (isCapturePaintTimeout(nested)) return true
+    }
+    current = current.cause
+  }
+  return false
+}
+
+/**
  * Exactly one bounded recapture, only for a changed paint outside the grid (#37667 a, @cto 6254e549).
  * The first attempt's refusal and the pair it judged are returned so the run records them: a retry that
  * passes can never hide the evidence that it retried. A second refusal propagates exactly as a single
@@ -1675,7 +1694,15 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
             const darwinCommandFailure =
               process.platform === "darwin" && causes.some((cause) => cause.captureCommand !== undefined)
             const outsideRefusal = paintOutsideGridRefusal(error)
-            if (error.name !== "CaptureCalibrationRefused" && !darwinCommandFailure && outsideRefusal === undefined) {
+            // A paint timeout means the pixel oracle could not be established for this window. That is
+            // a refusal of the pixel route, which every pixel row names and the text/query rows do not
+            // need: losing the whole run to it discards rows the pixel route never touched.
+            if (
+              error.name !== "CaptureCalibrationRefused" &&
+              !isCapturePaintTimeout(error) &&
+              !darwinCommandFailure &&
+              outsideRefusal === undefined
+            ) {
               throw error
             }
             calibrationError = error
