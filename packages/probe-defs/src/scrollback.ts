@@ -1094,6 +1094,8 @@ export const scrollbackProbes: ProbeDefinition[] = [
   ...regionReadbackProbes(scrollbackReadbackRows),
   {
     ...probe("scrollback.alt-screen", altScreenSeparateScrollbackLib, altScreenSeparateScrollbackTerm, "screenshot"),
+    // The App callback sizes its fill from ctx.rows / ctx.cols, so it must declare the geometry it reads:
+    // without this the collector's source refuses the row as undeclared terminal geometry before any write.
     termNeedsGeometry: true,
     // The held arm takes about 21 pictures at 0.92 s each; the 30 s default is too short for it (#44175 8).
     wallMs: HELD_VIEWPORT_WALL_MS,

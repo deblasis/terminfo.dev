@@ -140,6 +140,7 @@ describe("text qualification recipes", () => {
     expect(textQualificationRecipeFor(macos)).toBe("iterm2-api-text-cells-v1")
     expect(textQualificationRecipeFor(subject("macOS", "terminal-app"))).toBe("macos-text-cells-v1")
     expect(textQualificationRecipeFor(windowsTerminal)).toBe("windows-terminal-text-cells-v1")
+    expect(textQualificationRecipeFor(subject("windows", "wintty"))).toBe("wintty-text-cells-v1")
     expect(textQualificationRecipeFor(subject("windows", "alacritty"))).toBeUndefined()
     expect(textQualificationRecipeFor(subject("linux", "kitty"))).toBeUndefined()
     expect(textQualificationRecipeFor(subject("macos", "tmux", "mux"))).toBeUndefined()

@@ -56,9 +56,20 @@ export const LINUX_GHOSTTY_1_4_VIEWPORT_ROUTE =
   "linux ghostty 1.4.0 default bindings (shift+Page_Up/Page_Down/Home/End), XTEST"
 
 /**
+ * Hosted Windows Wintty: the fork's default Windows bindings (src/config/Config.zig:8974-8993,
+ * scroll_to_top/bottom on ctrl+shift+Home/End and scroll_page_up/down on shift+Page_Up/Page_Down)
+ * pressed through the app's test seam (`terminal-key`), the same seam path that carries the paste
+ * chord. Source, not a delivery proof: the held reader presses bottom and refuses when the frame
+ * does not come back.
+ */
+export const WINTTY_WINDOWS_VIEWPORT_ROUTE =
+  "hosted wintty windows default bindings (shift+Page_Up/Page_Down, ctrl+shift+Home/End), test seam terminal-key"
+
+/**
  * The routes whose endpoint behaviour is bound, by exact identity (@cto 1154; the two Linux routes @cto a6ed9b08,
- * 34278; the two Ghostty routes @cto f584ccea, #37249). An endpoint claim on any other route, including one whose
- * name merely resembles these, stays TODO.
+ * 34278; the two Ghostty routes @cto f584ccea, #37249; the Windows Wintty route with the fork's default
+ * bindings above). An endpoint claim on any other route, including one whose name merely resembles these,
+ * stays TODO.
  */
 const ENDPOINT_BOUND_ROUTES: ReadonlySet<string> = new Set([
   ALACRITTY_0_17_VIEWPORT_ROUTE,
@@ -66,6 +77,7 @@ const ENDPOINT_BOUND_ROUTES: ReadonlySet<string> = new Set([
   LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
   GHOSTTY_1_4_VIEWPORT_ROUTE,
   LINUX_GHOSTTY_1_4_VIEWPORT_ROUTE,
+  WINTTY_WINDOWS_VIEWPORT_ROUTE,
 ])
 
 /** Rows the fixture needs: 10 lines of growth plus the empty-history line must stay below one screen. */
@@ -480,9 +492,13 @@ export function heldAltScreen(ctx: TermProbeSource, reader: Reader): Promise<Pro
 
 /** The qualified Linux output row reuses the same held reader and observed-model qualification. */
 export function heldViewportHoldOutput(ctx: TermProbeSource, reader: Reader): Promise<ProbeCallbackResult> {
-  if (reader.route !== LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE && reader.route !== XTERM_411_VIEWPORT_ROUTE) {
+  if (
+    reader.route !== LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE &&
+    reader.route !== XTERM_411_VIEWPORT_ROUTE &&
+    reader.route !== WINTTY_WINDOWS_VIEWPORT_ROUTE
+  ) {
     return Promise.resolve(
-      todo(`viewport output hold has no qualified Linux route: ${reader.route}`, {
+      todo(`viewport output hold has no qualified route: ${reader.route}`, {
         route: reader.route,
       }),
     )

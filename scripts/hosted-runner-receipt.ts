@@ -347,8 +347,9 @@ function measureWindowsAppLaunch() {
   required("APP_EXECUTABLE")
   required("APP_SOURCE_ARTIFACT")
   let value: unknown
-  if (appId === "windows-terminal" || appId === "wezterm") {
-    const expectedExecutable = appId === "windows-terminal" ? "WindowsTerminal.exe" : "wezterm-gui.exe"
+  if (appId === "windows-terminal" || appId === "wezterm" || appId === "wintty") {
+    const expectedExecutable =
+      appId === "windows-terminal" ? "WindowsTerminal.exe" : appId === "wintty" ? "Wintty.exe" : "wezterm-gui.exe"
     const script = `$ErrorActionPreference = 'Stop'
 $expected = Get-Item -LiteralPath $env:APP_EXECUTABLE
 if ($expected.PSIsContainer -or $expected.Name -cne '${expectedExecutable}') { throw 'APP_EXECUTABLE must name ${expectedExecutable}' }
@@ -501,7 +502,7 @@ ${versionField}  executableSha256 = $exeSha
     }
   } else {
     throw new Error(
-      `Hosted Windows receipt requires APP_ID=windows-terminal, alacritty, wezterm, conhost, or mintty; received ${JSON.stringify(appId)}`,
+      `Hosted Windows receipt requires APP_ID=windows-terminal, alacritty, wezterm, conhost, mintty, or wintty; received ${JSON.stringify(appId)}`,
     )
   }
   const receipt = parseAppLaunchReceipt(value, "collector", "term", "Hosted Windows launch measurement")
@@ -786,7 +787,7 @@ async function main(): Promise<void> {
   const direct =
     appId !== undefined &&
     ((os === "macOS" && ["ghostty", "wezterm", "alacritty"].includes(appId)) ||
-      (os === "Windows" && ["windows-terminal", "wezterm", "alacritty", "conhost", "mintty"].includes(appId)))
+      (os === "Windows" && ["windows-terminal", "wezterm", "alacritty", "conhost", "mintty", "wintty"].includes(appId)))
   if (direct) {
     // The workflow has already transformed this exact launch array before its first disk write.
     // Read only this handoff; never reconstruct argv from a process command line or another recipe.

@@ -5,13 +5,18 @@
  * @testonly none
  */
 import { expect, test } from "vitest"
-import { ALACRITTY_0_17_VIEWPORT_ROUTE, LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE } from "@terminfo/probe-defs"
+import {
+  ALACRITTY_0_17_VIEWPORT_ROUTE,
+  LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
+  WINTTY_WINDOWS_VIEWPORT_ROUTE,
+} from "@terminfo/probe-defs"
 import {
   createOwnedTerminal,
   gatedPrivateWrite,
   linuxViewportKeys,
   parseProcessOwnerAssertion,
   parseTerminalAppOwner,
+  windowsViewportKeys,
 } from "./owned-terminal.ts"
 import { withRunSignal } from "./tty.ts"
 import { itermPromptTargetReviewed } from "./app-semantic-state.ts"
@@ -236,6 +241,35 @@ test("Linux Alacritty 0.17.0 gets its own XTEST route only on its own unmultiple
   }
 })
 
+// Hosted Windows Wintty: its own default bindings (fork Config.zig:8974-8993, the windows block) pressed through
+// the app's test seam (`terminal-key`). Decided from the qualified subject alone, before any input install.
+test("Windows Wintty gets its default viewport bindings only on its own unmultiplexed launch", () => {
+  const run = "a".repeat(32)
+  const qualified = {
+    appId: "wintty",
+    platform: "windows",
+    runId: run,
+    expectedLaunchRunId: run,
+    multiplexed: false,
+  }
+  expect(windowsViewportKeys(qualified)?.viewportKeys).toEqual({
+    route: WINTTY_WINDOWS_VIEWPORT_ROUTE,
+    keys: { pageUp: "shift+Page_Up", pageDown: "shift+Page_Down", top: "ctrl+shift+Home", bottom: "ctrl+shift+End" },
+  })
+  for (const [change, value] of [
+    ["appId", "alacritty"],
+    ["appId", undefined],
+    ["platform", "linux"],
+    ["platform", "darwin"],
+    ["runId", "b".repeat(32)],
+    ["runId", undefined],
+    ["multiplexed", true],
+  ] as const) {
+    expect(windowsViewportKeys({ ...qualified, [change]: value }), `${change}=${String(value)}`).toBeUndefined()
+  }
+  expect(windowsViewportKeys({ ...qualified, runId: "", expectedLaunchRunId: "" }), "empty launch id").toBeUndefined()
+})
+
 // @failure Linux Ghostty 1.4.0 gets the default-binding XTEST route back: its key presses leave the overlay scrollbar
 //   in the bottom-right corner, the next calibration renewal refuses the grid, and the whole run dies with no
 //   cells (#37276; runs 2026-11-21T00-21-49Z and 00-34-20Z).
@@ -256,4 +290,46 @@ test("Linux Ghostty 1.4.0 has no viewport route until its calibration renewal su
   expect(linuxViewportKeys({ ...qualified, appId: "alacritty", targetVersion: "0.17.0" })?.viewportKeys.route).toBe(
     LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
   )
+})
+
+// The owned Windows arm. It reads no receipt, so its refusals are what keep an owned-host run from
+// being mistaken for a hosted one: a run cannot be both arms, and it cannot present a receipt.
+const ownedRun = "d".repeat(32)
+const ownedLaunch = { launch: { executablePath: "C:\\fixture\\Wintty.exe" } }
+
+test("the owned Windows arm and the hosted arm cannot both be named", async () => {
+  await expect(
+    createOwnedTerminal({
+      captureRunId: ownedRun,
+      out: process.stdout,
+      expectedLaunchRunId: ownedRun,
+      windowsHosted: { receiptPath: "C:\\fixture\\never-read.json" },
+      windowsOwned: ownedLaunch,
+    }),
+  ).rejects.toThrow(/exactly one platform receipt/)
+})
+
+test("the owned Windows arm refuses a run that also presents a disposable receipt, before any live read", async () => {
+  // On Windows the arm reaches its receipt check first; elsewhere it refuses by platform. Either
+  // way the run does not become owned, which is the property under test.
+  const previous = process.env.TERMINFO_DISPOSABLE_RECEIPT
+  process.env.TERMINFO_DISPOSABLE_RECEIPT = "C:\\fixture\\hosted.json"
+  try {
+    const refusal = await createOwnedTerminal({
+      captureRunId: ownedRun,
+      out: process.stdout,
+      expectedLaunchRunId: ownedRun,
+      windowsOwned: ownedLaunch,
+    }).then(
+      () => undefined,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    )
+    expect(refusal).toBeDefined()
+    if (process.platform === "win32") {
+      expect(refusal).toMatch(/refuses a run that also presents a disposable-ownership receipt/u)
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TERMINFO_DISPOSABLE_RECEIPT
+    else process.env.TERMINFO_DISPOSABLE_RECEIPT = previous
+  }
 })
