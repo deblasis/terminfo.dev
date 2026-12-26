@@ -22,6 +22,7 @@
  */
 
 import { INVALID_HANDLE_VALUE, loadKernel32, type Kernel32 } from "./windows-kernel32.ts"
+import type { CaptureChromeBand } from "./capture-calibration.ts"
 
 /** The rows of the walk, structurally the `AncestryRow` the Darwin arm already speaks. */
 export interface WindowsProcessRow {
@@ -219,8 +220,13 @@ export function windowsCommBase(comm: string): string {
   return (slash === -1 ? trimmed : trimmed.slice(slash + 1)).toLowerCase()
 }
 
-export type HostedWindowsAppId = "windows-terminal" | "alacritty" | "wezterm" | "conhost" | "mintty"
-export type HostedWindowsApp = { id: HostedWindowsAppId; comm: string }
+export type HostedWindowsAppId = "windows-terminal" | "alacritty" | "wezterm" | "conhost" | "mintty" | "wintty"
+export type HostedWindowsApp = {
+  id: HostedWindowsAppId
+  comm: string
+  /** Self-repainting chrome above the grid (e.g. Wintty's title bar); absent keeps the whole-window rule. */
+  captureChromeBand?: CaptureChromeBand
+}
 
 /** The one Windows terminal executable table shared by owned-terminal and detect.ts. */
 export const HOSTED_WINDOWS_EXECUTABLE: Readonly<Record<string, HostedWindowsApp>> = {
@@ -229,6 +235,11 @@ export const HOSTED_WINDOWS_EXECUTABLE: Readonly<Record<string, HostedWindowsApp
   "wezterm-gui.exe": { id: "wezterm", comm: "wezterm-gui.exe" },
   "conhost.exe": { id: "conhost", comm: "conhost.exe" },
   "mintty.exe": { id: "mintty", comm: "mintty.exe" },
+  "wintty.exe": {
+    id: "wintty",
+    comm: "Wintty.exe",
+    captureChromeBand: { y: 0, height: 36, reason: "Wintty title bar / tab chrome" },
+  },
 }
 
 /** Map a github-hosted-runner win32 appLaunch.executablePath to the hosted Windows terminal apps. */
@@ -237,7 +248,7 @@ export function hostedWindowsAppFromExecutablePath(executablePath: string): Host
   const app = HOSTED_WINDOWS_EXECUTABLE[base]
   if (!app) {
     throw new Error(
-      `Hosted Windows receipt executable is not one of WindowsTerminal.exe, alacritty.exe, wezterm-gui.exe, conhost.exe, mintty.exe: ${JSON.stringify(executablePath)}`,
+      `Hosted Windows receipt executable is not one of WindowsTerminal.exe, alacritty.exe, wezterm-gui.exe, conhost.exe, mintty.exe, Wintty.exe: ${JSON.stringify(executablePath)}`,
     )
   }
   return app

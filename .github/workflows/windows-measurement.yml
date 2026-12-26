@@ -7,7 +7,7 @@ on:
         description: "Collection target rows; defaults to every hosted Windows terminal"
         type: string
         required: false
-        default: '{"include":[{"id":"windows-terminal"},{"id":"alacritty"},{"id":"wezterm"},{"id":"conhost"},{"id":"mintty"}]}'
+        default: '{"include":[{"id":"windows-terminal"},{"id":"alacritty"},{"id":"wezterm"},{"id":"conhost"},{"id":"mintty"},{"id":"wintty"}]}'
       probe_ids:
         description: "JSON probe IDs; null collects the full suite"
         type: string
@@ -23,6 +23,16 @@ on:
         type: boolean
         required: false
         default: true
+      wintty_seam:
+        description: "Arm the Wintty test seam (WINTTY_TEST_SEAM / WINTTY_TEST_SEAM_INPUT) on the wintty row; experimental, off by default"
+        type: boolean
+        required: false
+        default: false
+      trace_write_cell:
+        description: "Diagnostic: a 'row;col' CUP address whose writes the collector logs with a stack (TERMINFO_TRACE_WRITE_CELL); empty is off"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -68,7 +78,7 @@ jobs:
           # shares exactly the parser run-parser validates with; a second copy is the drift this
           # extraction exists to prevent (28216).
           mkdir -p "$APPARATUS/scripts" "$APPARATUS/packages/terminfo.dev/src" "$APPARATUS/packages/run-parser/src" "$APPARATUS/packages/admin/src" "$OUT"
-          for source in scripts/hosted-runner-receipt.ts packages/terminfo.dev/src/disposable-receipt.ts packages/run-parser/src/app-launch.ts packages/admin/src/non-default-settings.json; do
+          for source in scripts/hosted-runner-receipt.ts scripts/wintty-seam-launch.ps1 packages/terminfo.dev/src/disposable-receipt.ts packages/run-parser/src/app-launch.ts packages/admin/src/non-default-settings.json; do
             curl --fail --silent --show-error \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H 'Accept: application/vnd.github.raw+json' \
@@ -106,6 +116,10 @@ jobs:
       - name: Install this job's terminal
         env:
           APP_ID: ${{ matrix.id }}
+          WINTTY_FIXTURE_REPO: ${{ vars.WINTTY_FIXTURE_REPO }}
+          WINTTY_FIXTURE_ASSET: ${{ vars.WINTTY_FIXTURE_ASSET }}
+          WINTTY_FIXTURE_RELEASE: ${{ vars.WINTTY_FIXTURE_RELEASE }}
+          WINTTY_FIXTURE_SHA256: ${{ vars.WINTTY_FIXTURE_SHA256 }}
         run: |
           set -euo pipefail
           sha256_file() {
@@ -276,6 +290,56 @@ jobs:
               echo "preinstalled mintty.exe sha256: $(sha256_file "$MINTTY_EXE") ($MINTTY_EXE)"
               "$MINTTY_EXE" --version
               ;;
+            wintty)
+              WINTTY_DIR="$RUNNER_TEMP/wintty"
+              WINTTY_ZIP="$RUNNER_TEMP/measurement-artifacts/wintty-portable.zip"
+              # The fixture is one release asset. Unset, it is wintty-portable.zip in a
+              # release of this repository (the earlier fixtures). WINTTY_FIXTURE_REPO
+              # and WINTTY_FIXTURE_ASSET point at another repository's public release,
+              # such as deblasis/wintty w1.0.0-rc.11 with
+              # wintty-1.0.0-rc.11-oss-seam-debug-win-x64.zip; that one is fetched from
+              # its public URL because this job's token is scoped to this repository.
+              WINTTY_REPO="${WINTTY_FIXTURE_REPO:-}"
+              if [ -z "$WINTTY_REPO" ]; then WINTTY_REPO="$GITHUB_REPOSITORY"; fi
+              WINTTY_ASSET="${WINTTY_FIXTURE_ASSET:-}"
+              if [ -z "$WINTTY_ASSET" ]; then WINTTY_ASSET=wintty-portable.zip; fi
+              WINTTY_RELEASE="${WINTTY_FIXTURE_RELEASE:-}"
+              if [ -z "$WINTTY_RELEASE" ]; then WINTTY_RELEASE=wintty-fixture; fi
+              WINTTY_EXPECTED_SHA256="${WINTTY_FIXTURE_SHA256:-}"
+              if [ -e "$WINTTY_DIR" ]; then
+                echo "Target directory $WINTTY_DIR already exists; refusing reuse" >&2
+                exit 1
+              fi
+              if [ -z "$WINTTY_EXPECTED_SHA256" ]; then
+                echo "Configure WINTTY_FIXTURE_SHA256 with the pinned Wintty portable ZIP SHA-256" >&2
+                exit 1
+              fi
+              if [ "$WINTTY_REPO" = "$GITHUB_REPOSITORY" ]; then
+                gh release download "$WINTTY_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "$WINTTY_ASSET" --dir "$RUNNER_TEMP/measurement-artifacts" --clobber
+              else
+                curl -fsSL -o "$RUNNER_TEMP/measurement-artifacts/$WINTTY_ASSET" \
+                  "https://github.com/$WINTTY_REPO/releases/download/$WINTTY_RELEASE/$WINTTY_ASSET"
+              fi
+              if [ "$WINTTY_ASSET" != "wintty-portable.zip" ]; then
+                mv "$RUNNER_TEMP/measurement-artifacts/$WINTTY_ASSET" "$WINTTY_ZIP"
+              fi
+              WINTTY_ACTUAL_SHA256="$(sha256_file "$WINTTY_ZIP")"
+              WINTTY_WIN_ZIP="$(cygpath -w "$WINTTY_ZIP")"
+              echo "Wintty portable ZIP sha256: $WINTTY_ACTUAL_SHA256 ($WINTTY_ZIP)"
+              test "$WINTTY_ACTUAL_SHA256" = "$WINTTY_EXPECTED_SHA256" || {
+                echo "Wintty portable ZIP sha256 mismatch: expected $WINTTY_EXPECTED_SHA256, got $WINTTY_ACTUAL_SHA256" >&2
+                exit 1
+              }
+              powershell -NoProfile -Command "Expand-Archive -Path '$WINTTY_WIN_ZIP' -DestinationPath '$RUNNER_TEMP/wintty_unpacked' -Force"
+              mkdir -p "$WINTTY_DIR"
+              cp -r "$RUNNER_TEMP"/wintty_unpacked/* "$WINTTY_DIR/"
+              test -f "$WINTTY_DIR/Wintty.exe" || { echo "Wintty binary missing at $WINTTY_DIR/Wintty.exe" >&2; exit 1; }
+              WIN_EXE="$(cygpath -w "$WINTTY_DIR/Wintty.exe")"
+              WINTTY_VERSION="$(powershell -NoProfile -Command "(Get-Item -LiteralPath '$WIN_EXE').VersionInfo.ProductVersion" | tr -d '\r\n')"
+              if [ -z "$WINTTY_VERSION" ]; then echo "Wintty executable has no ProductVersion" >&2; exit 1; fi
+              jq -n --arg version "$WINTTY_VERSION" --arg url "gh release $WINTTY_REPO@$WINTTY_RELEASE ($WINTTY_ASSET)" --arg sha256 "$WINTTY_ACTUAL_SHA256" --arg executable "$WIN_EXE" \
+                '{version:$version,url:$url,sha256:$sha256,executable:$executable}' > "$RUNNER_TEMP/measurement-artifacts/wintty-archive.json"
+              ;;
             *) echo "Unknown Windows measurement app: $APP_ID" >&2; exit 1 ;;
           esac
 
@@ -285,6 +349,9 @@ jobs:
         env:
           APP_ID: ${{ matrix.id }}
           WINDOWS_INPUT: ${{ inputs.windows_input }}
+          WINTTY_SEAM: ${{ inputs.wintty_seam }}
+          TRACE_WRITE_CELL_INPUT: ${{ inputs.trace_write_cell }}
+          TERMINFO_TRACE_WRITE_CELL: ${{ inputs.trace_write_cell }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/measurement-artifacts"
@@ -297,6 +364,9 @@ jobs:
             for log in collector.log launcher.log; do tail -n 200 "$OUT/$log" | LC_ALL=C sed "s/^/$log: /" || true; done >&2
             exit $((code ? code : 1))
           ' EXIT
+          # Diagnostic only; empty keeps the collector's write path exactly as it was.
+          TRACE_WRITE_CELL="${TRACE_WRITE_CELL_INPUT:-}"
+          [[ -z "$TRACE_WRITE_CELL" || "$TRACE_WRITE_CELL" =~ ^[0-9]+\;[0-9]+$ ]] || { echo "Invalid trace_write_cell (expected row;col): $TRACE_WRITE_CELL" >&2; exit 1; }
           APPARATUS="$RUNNER_TEMP/hosted-apparatus"
           COMMAND_PATH="$RUNNER_TEMP/collect.ps1"
           CAPTURE_RUN_ID=""
@@ -339,12 +409,21 @@ jobs:
               WIN_EXECUTABLE='C:\Program Files\Git\usr\bin\mintty.exe'
               WIN_SOURCE_ARTIFACT="$WIN_EXECUTABLE"
               ;;
+            wintty)
+              APP_DIR="$(cygpath -w "$RUNNER_TEMP/wintty")"
+              WIN_EXECUTABLE="$(cygpath -w "$RUNNER_TEMP/wintty/Wintty.exe")"
+              WIN_SOURCE_ARTIFACT="$(cygpath -w "$OUT/wintty-portable.zip")"
+              ;;
             *) echo "Unknown Windows collection app: $APP_ID" >&2; exit 1 ;;
           esac
 
           # Hosted input is on by default (keys only, #30723); windows_input=false switches it off, and only Windows Terminal has a bound route.
           WINDOWS_INPUT_FLAG=0
           if [[ "$WINDOWS_INPUT" == true && "$APP_ID" == windows-terminal ]]; then WINDOWS_INPUT_FLAG=1; fi
+          # Wintty answers a query faster than the console host answers DA1; without the sentinel
+          # first, the reply is credited to the console host. The owned measurement used this order.
+          SENTINEL_FIRST_FLAG=0
+          if [[ "$APP_ID" == wintty ]]; then SENTINEL_FIRST_FLAG=1; fi
 
           PROBE_IDS_ARGS=""
           if [[ "$PROBE_IDS" != null ]]; then
@@ -354,11 +433,16 @@ jobs:
           fi
           cat > "$COMMAND_PATH" <<PS1
           \$ErrorActionPreference = "Continue"
+          # One collector per run; a duplicate launch of the command exits before touching the
+          # log, exit marker or receipt.
+          \$collectorLockPath = "$WIN_OUT\\collector.lock"
+          try { \$collectorLock = [System.IO.File]::Open(\$collectorLockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None) } catch { exit 0 }
           \$env:PATH = "$APP_DIR;$BUN_DIR;$NODE_DIR;" + \$env:PATH
           \$env:TERMINFO_DISPOSABLE_RECEIPT = "$WIN_OUT\\host-measured.json"
           \$env:TERMINFO_CAPTURE_DIRECTORY = "$WIN_OUT\\artifacts"
           \$env:TERMINFO_CAPTURE_RUN_ID = "$CAPTURE_RUN_ID"
           \$env:TERMINFO_WINDOWS_INPUT = "$WINDOWS_INPUT_FLAG"
+          \$env:TERMINFO_SENTINEL_FIRST = "$SENTINEL_FIRST_FLAG"
 
           \$attempts = 0
           while (-not (Test-Path "$WIN_OUT\\collector-ready")) {
@@ -439,6 +523,71 @@ jobs:
               printf '%s\0' "${APP_ARGV[@]}" | node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" --app-argv > "$OUT/app-argv.json"
               "${APP_ARGV[@]}" > "$OUT/launcher.log" 2>&1 &
               ;;
+            wintty)
+              WINTTY_TEMP_ROOT_WIN="$(powershell -NoProfile -Command "\$p = Join-Path \$env:LOCALAPPDATA 'Temp'; Join-Path \$p ('wintty-terminfo-' + [guid]::NewGuid().ToString('N'))" | tr -d '\r\n')"
+              if [ -z "$WINTTY_TEMP_ROOT_WIN" ]; then echo "Wintty temp root was not created" >&2; exit 1; fi
+              WINTTY_TEMP_ROOT="$(cygpath -u "$WINTTY_TEMP_ROOT_WIN")"
+              mkdir -p "$WINTTY_TEMP_ROOT/wintty" "$WINTTY_TEMP_ROOT/state" "$WINTTY_TEMP_ROOT/sessiond/data" "$WINTTY_TEMP_ROOT/sessiond/logs" "$WINTTY_TEMP_ROOT/sessiond/bin"
+              # The OSS zip carries no sessiond directory; the env vars below stay set
+              # for builds that do.
+              if [ -d "$RUNNER_TEMP/wintty/sessiond" ]; then
+                cp -r "$RUNNER_TEMP/wintty/sessiond/." "$WINTTY_TEMP_ROOT/sessiond/bin/"
+              fi
+              cp "$COMMAND_PATH" "$WINTTY_TEMP_ROOT/collect.ps1"
+              WINTTY_RUN_ID="$(node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" run-id "$OUT/job-start.json" | tr -d '\r\n')"
+              if ! printf '%s' "$WINTTY_RUN_ID" | grep -Eq '^[0-9a-f]{32}$'; then
+                echo "Invalid hosted run id for Wintty: $WINTTY_RUN_ID" >&2
+                exit 1
+              fi
+              WINTTY_COLLECT_FWD="${WINTTY_TEMP_ROOT_WIN//\\//}/collect.ps1"
+              # Shipped defaults: no config file at all. `-e` opens the collector's
+              # window and runs the command only in its first pane; the hidden quick
+              # terminal does not inherit it.
+              APP_ARGV=("$RUNNER_TEMP/wintty/Wintty.exe" -e powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$WINTTY_COLLECT_FWD")
+              printf '%s\0' "${APP_ARGV[@]}" | node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" --app-argv > "$OUT/app-argv.json"
+              # The seam is opt-in and off by default. The client's pipe is unref'd so the collector
+              # exits after run.json; the connect and each reply are bounded by the request timeout
+              # so a stalled seam fails fast instead of holding the queue.
+              # The launch goes through one env invocation so the optional seam variables are plain
+              # arguments in an array; a splice inside a backslash-continued assignment list is split.
+              WINTTY_SEAM_ARGS=()
+              WINTTY_LAUNCH=("${APP_ARGV[@]}")
+              if [[ "$WINTTY_SEAM" == "true" ]]; then
+                # A seam build refuses every seam op unless it was started through seam-launch:
+                # the proof gate binds the seam token to the instance's test identity, and a
+                # direct launch with the token in the environment answers refused (run
+                # 51893305657 turned 26 open rows invalid that way). The launcher reads the
+                # identity and the token from its own environment, computes the proof and
+                # starts the app; the identity names the run the instance belongs to.
+                WINTTY_SEAM_LAUNCHER="$RUNNER_TEMP/wintty/seam-launch/seam-launch.exe"
+                if [ ! -f "$WINTTY_SEAM_LAUNCHER" ]; then
+                  echo "wintty_seam=true needs seam-launch and the asset carries none at $WINTTY_SEAM_LAUNCHER; run without wintty_seam or use an asset built with seam-launch" >&2
+                  exit 1
+                fi
+                WINTTY_SEAM_TOKEN="$(node -e "process.stdout.write(require('node:crypto').randomBytes(16).toString('hex'))")"
+                # node, not jq: the runner's jq rejects the combined -cn flag (run 51914042811,
+                # "jq: Unknown option -N"). node is already how the token and run id are made.
+                WINTTY_IDENTITY="$(node -e 'process.stdout.write(JSON.stringify({v:1, scenario:"terminfo hosted measurement", owner:"deblasis/terminfo.dev", role:"under-test", row:"shown", tier:"oss", verdict:"pending"}))')"
+                WINTTY_SEAM_ARGS=(WINTTY_TEST_SEAM="$WINTTY_SEAM_TOKEN" WINTTY_TEST_SEAM_INPUT=1 WINTTY_TEST_IDENTITY="$WINTTY_IDENTITY")
+                WINTTY_APP_ARGS_JSON="$(node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' -- "${APP_ARGV[@]:1}")"
+                WINTTY_LAUNCH=(pwsh -NoProfile -ExecutionPolicy Bypass -File "$APPARATUS/scripts/wintty-seam-launch.ps1" -Launcher "$(cygpath -w "$WINTTY_SEAM_LAUNCHER")" -Exe "$(cygpath -w "$RUNNER_TEMP/wintty/Wintty.exe")" -AppArgsJson "$WINTTY_APP_ARGS_JSON")
+              fi
+              env \
+                TEMP="$WINTTY_TEMP_ROOT_WIN" \
+                TMP="$WINTTY_TEMP_ROOT_WIN" \
+                XDG_CONFIG_HOME="$WINTTY_TEMP_ROOT_WIN" \
+                WINTTY_TEST_CONFIG=1 \
+                WINTTY_TEST_RUN_ID="$WINTTY_RUN_ID" \
+                WINTTY_STATE_BASE="$WINTTY_TEMP_ROOT_WIN\\state" \
+                WINTTY_SESSIOND_PIPE="\\\\.\\pipe\\winttyd-test-$WINTTY_RUN_ID" \
+                WINTTY_SESSIOND_DATA_DIR="$WINTTY_TEMP_ROOT_WIN\\sessiond\\data" \
+                WINTTY_SESSIOND_LOG_FILE="$WINTTY_TEMP_ROOT_WIN\\sessiond\\logs\\sessiond.log" \
+                WINTTY_SESSIOND_BIN_DIR="$WINTTY_TEMP_ROOT_WIN\\sessiond\\bin" \
+                XDG_STATE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-state" \
+                XDG_CACHE_HOME="$WINTTY_TEMP_ROOT_WIN\\state\\xdg-cache" \
+                ${WINTTY_SEAM_ARGS[@]+"${WINTTY_SEAM_ARGS[@]}"} \
+                "${WINTTY_LAUNCH[@]}" > "$OUT/launcher.log" 2>&1 &
+              ;;
             *) echo "Unknown Windows collection app: $APP_ID" >&2; exit 1 ;;
           esac
 
@@ -447,17 +596,34 @@ jobs:
           node --experimental-strip-types "$APPARATUS/scripts/hosted-runner-receipt.ts" emit "$OUT/job-start.json" "$OUT/host-measured.json"
           touch "$OUT/collector-ready"
 
-          for attempt in {1..900}; do
+          # The Wintty pixel route plus its seam-driven input rows measured 473 s of collection; the
+          # waiter must outlast that, and the job's own bound (25 min) still caps it.
+          for attempt in {1..1200}; do
             if [ -f "$OUT/collector-exit" ]; then
               status="$(cat "$OUT/collector-exit" | tr -d '\r\n ')"
               test "$status" = 0 || { echo "$APP_ID collector failed ($status); see collector.log artifact" >&2; exit 1; }
               test -s "$OUT/run.json" || { echo "$APP_ID collector returned no run.json" >&2; exit 1; }
               collected=yes
+              # serve.ts catches a refused Wintty pixel capture on purpose, to keep the text route, so the
+              # collector exits 0 with a run.json either way. Such a run measured 130 supported against 185
+              # (49680165943: a WinttySplash window was still visible when the capture owner enumerated, so it
+              # found 2 candidates where it requires 1). Refuse it by the collector's own wording rather than
+              # upload it as a measurement; the always-run upload below still keeps collector.log as evidence.
+              if [[ "$APP_ID" == wintty ]] && grep -q 'the pixel capture was refused' "$OUT/collector.log"; then
+                echo "wintty pixel capture was refused: this run has no pixel route and is not a measurement; see collector.log artifact" >&2
+                exit 1
+              fi
               exit 0
             fi
             sleep 1
           done
-          echo "$APP_ID collector did not finish within 900 seconds; see launcher/collector artifacts" >&2
+          echo "$APP_ID collector did not finish within 1200 seconds; see launcher/collector artifacts" >&2
+          # A still-running pane holds collector.log/draft open and breaks the artifact zip; stop
+          # Wintty so the always-run upload can capture what the run reached.
+          if [[ "$APP_ID" == wintty ]]; then
+            powershell.exe -NoProfile -Command "Get-Process Wintty -ErrorAction SilentlyContinue | Stop-Process -Force" >/dev/null 2>&1 || true
+            sleep 1
+          fi
           exit 1
 
       - name: Qualify the owned application terminal
@@ -469,6 +635,21 @@ jobs:
           APP="$(jq -er '.executable' "$RUNNER_TEMP/measurement-artifacts/$APP_ID-archive.json")"
           OUT="$(cygpath -w "$RUNNER_TEMP/measurement-artifacts")"
           bun packages/admin/src/windows-app-qualification.ts "$APP_ID" "$APP" "$OUT"
+
+      - name: Retain the Wintty app log beside the run artifacts
+        if: always() && matrix.id == 'wintty'
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'measurement-artifacts'
+          $roots = Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Temp') -Directory -Filter 'wintty-terminfo-*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
+          $logs = $roots | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter 'ghostty-*.log' -ErrorAction SilentlyContinue } | Sort-Object LastWriteTime -Descending
+          if (-not $logs) {
+            Write-Output 'No Wintty app log found under wintty-terminfo-*; app log unavailable'
+            exit 0
+          }
+          $dest = Join-Path $out 'wintty-app.log'
+          Copy-Item -LiteralPath $logs[0].FullName -Destination $dest -Force
+          Write-Output "Retained Wintty app log: $($logs[0].FullName) -> $dest"
 
       - name: Upload the receipt beside the exact collected run
         if: always() && matrix.id != 'vscode' && matrix.id != 'tabby' && matrix.id != 'conemu'

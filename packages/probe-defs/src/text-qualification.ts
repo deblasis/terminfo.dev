@@ -24,6 +24,12 @@ export const TEXT_QUALIFICATION_RECIPES = {
     app: "windows-terminal",
     shapes: [...MAPPING_SHAPES, "console-host-ownership"],
   },
+  // Wintty's own UIA TextPattern, on the same console-host ownership contract as Windows Terminal.
+  "wintty-text-cells-v1": {
+    os: "windows",
+    app: "wintty",
+    shapes: [...MAPPING_SHAPES, "console-host-ownership"],
+  },
   "wezterm-windows-text-cells-v1": {
     os: "windows",
     app: "wezterm",

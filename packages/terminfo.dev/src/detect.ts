@@ -36,6 +36,7 @@ const TERM_PROGRAM_MAP: Record<string, string> = {
   Hyper: "hyper",
   tmux: "tmux",
   WarpTerminal: "warp",
+  Wintty: "wintty",
 }
 
 /** Known macOS bundle IDs for version lookup */
@@ -179,6 +180,15 @@ export function getWindowsAppVersion(terminalName: string, ancestorExecutablePat
       if (result.error || result.status !== 0) return ""
       const pattern = terminalName === "mintty" ? MINTTY_VERSION_PATTERN : ALACRITTY_VERSION_PATTERN
       return pattern.exec((result.stdout ?? "").trim())?.[1] ?? ""
+    }
+    if (terminalName === "wintty") {
+      if (!ancestorExecutablePath) return ""
+      const script = "$item = Get-Item -LiteralPath $env:WINTTY_EXECUTABLE; $item.VersionInfo.ProductVersion.Trim()"
+      return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+        encoding: "utf-8",
+        timeout: 3000,
+        env: { ...process.env, WINTTY_EXECUTABLE: ancestorExecutablePath },
+      }).trim()
     }
     return ""
   } catch {
