@@ -42,8 +42,11 @@ $stateRoot = Join-Path $tempRoot 'state'
 foreach ($d in $tempRoot, $stateRoot, (Join-Path $tempRoot 'wintty'), (Join-Path $tempRoot 'sessiond/data'), (Join-Path $tempRoot 'sessiond/logs'), (Join-Path $tempRoot 'sessiond/bin')) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
+# Everything EXCEPT the three names seam-launch owns: the identity and the seam
+# token come from the caller's environment (the proof is an HMAC over both, so
+# they must come from where the tool reads them), and the tool computes the
+# proof itself. Passing any of the three in -Set is a usage error (exit 64).
 $envArgs = @{
-    WINTTY_TEST_SEAM           = $token
     WINTTY_TEST_SEAM_INPUT     = '1'
     WINTTY_TEST_CONFIG         = '1'
     WINTTY_TEST_RUN_ID         = $runId
@@ -58,7 +61,9 @@ $envArgs = @{
 }
 $exe = Join-Path $app 'Wintty.exe'
 
+# The proof's two inputs, in the caller's environment.
 $env:WINTTY_TEST_IDENTITY = $identity
+$env:WINTTY_TEST_SEAM = $token
 . (Join-Path $src 'seam-launch.ps1')
 $child = Invoke-SeamLaunch -FilePath $exe -ArgumentList @('-e', 'cmd.exe', '/c', 'exit') -Set $envArgs -LauncherSource $src
 
