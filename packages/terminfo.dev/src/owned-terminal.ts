@@ -90,14 +90,17 @@ import {
 } from "@terminfo/probe-defs"
 import {
   readConsoleTitle,
+  readProcessImagePath,
   readWindowsConsoleGeometry,
   readWindowsConsoleIdentity,
   writeConsoleCellsRaw,
   writeConsoleTitle,
 } from "./windows-console-ffi.ts"
 import {
+  CONSOLE_HOST_IMAGES,
   consoleBufferOwner,
   consoleHostFromTable,
+  consoleHostsSharingImage,
   consoleIdentityMismatch,
   readWindowsConsoleCells,
   resolveConsoleHostIdentity,
@@ -123,11 +126,13 @@ import {
   hostedWindowsAppFromExecutablePath,
   readWindowsProcessTable,
   requireHostedWindowsAppAncestor,
+  windowsCommBase,
   windowsProcessAncestry,
   type HostedWindowsApp,
   type HostedWindowsAppId,
+  type WindowsProcessRow,
 } from "./windows-process-ancestry.ts"
-import { loadKernel32 } from "./windows-kernel32.ts"
+import { loadKernel32, type Kernel32 } from "./windows-kernel32.ts"
 import {
   assertOwnedTerminalWindow,
   createTerminalAppTabTitleReader,
@@ -144,11 +149,7 @@ import {
   type ProcessMarker,
 } from "./owned-process.ts"
 import { REX_GUI_EXECUTABLE_PATH, REX_SERVER_EXECUTABLE_SUFFIX, rexSessionName } from "./rex-session-launch.ts"
-import {
-  createLineRenditionTracker,
-  readWindowsTerminalRows,
-  readWindowsTerminalText,
-} from "./windows-terminal-text.ts"
+import { createLineRenditionTracker, readWindowsTerminalRows } from "./windows-terminal-text.ts"
 import {
   fenceWezTermText,
   paneTitleForFence,
@@ -1807,6 +1808,29 @@ async function readHostedGhosttySemanticCwd(input: {
   }
 }
 
+/**
+ * The buffer owner for a Windows terminal that starts more than one surface. The hosted rule names
+ * the terminal's only console-host child and refuses otherwise; that refusal then denies the
+ * ownership witness its read, though the read never uses the host's pid. So with several candidates
+ * the owner is named only when every one of them is proven to be the same image at the same path
+ * (`consoleHostsSharingImage`), which makes the citation identical whichever served this console.
+ * Anything else keeps the refusal, by name.
+ */
+function ownedConsoleHostLookup(
+  terminalPid: number,
+  table: readonly WindowsProcessRow[],
+  kernel: Kernel32,
+): ConsoleHostLookup {
+  // Only a child whose image is a console host is a candidate; the selection proves the rest.
+  const candidates = table.filter(
+    (row) =>
+      row.ppid === terminalPid &&
+      CONSOLE_HOST_IMAGES.some((image) => windowsCommBase(image) === windowsCommBase(row.comm)),
+  )
+  if (candidates.length <= 1) return consoleHostFromTable(terminalPid, table)
+  return consoleHostsSharingImage(candidates, (pid) => readProcessImagePath(pid, kernel))
+}
+
 /** The only path that registers a grant: platform validation, optional Linux fixture, then geometry. */
 export async function createOwnedTerminal(options: {
   captureRunId: string
@@ -1825,6 +1849,8 @@ export async function createOwnedTerminal(options: {
   appSemanticCapture?: (featureId: string, phase: string) => Promise<unknown>
   /** The collector's one installed Darwin capture owner, bound after this terminal is constructed. */
   readDarwinTitle?: TermProbeSource["readTitle"]
+  /** The collector's one installed Windows capture owner, bound after this terminal is constructed. */
+  readWindowsTitle?: TermProbeSource["readTitle"]
   /** Test seam for the 37257 Terminal.app tab-title read; production builds it from the owner assertion. */
   terminalAppTabTitle?: () => Promise<string>
 }): Promise<OwnedTerminal> {
@@ -2045,11 +2071,12 @@ export async function createOwnedTerminal(options: {
     )
     hostedAncestor = requireHostedWindowsAppAncestor(hostedWindowsApp.comm, windowsAncestry)
     // Classic conhost.exe is itself the console host (it does not spawn a second child host); every
-    // other hosted Windows terminal keeps the sibling table lookup (#39390, @cto 8abe5a30).
+    // other hosted Windows terminal uses the sibling table lookup (#39390, @cto 8abe5a30), naming
+    // one host only when every candidate is proven to be the same image at the same path.
     windowsConsoleHost =
       hostedWindowsApp.id === "conhost"
         ? { status: "named", host: { image: "conhost.exe", pid: hostedAncestor.pid, ppid: hostedAncestor.ppid } }
-        : consoleHostFromTable(hostedAncestor.pid, windowsTable)
+        : ownedConsoleHostLookup(hostedAncestor.pid, windowsTable, windowsKernel)
     process.stderr.write(
       `Hosted Windows console buffer owner: ${
         windowsConsoleHost.status === "named"
@@ -2154,7 +2181,9 @@ export async function createOwnedTerminal(options: {
         ? undefined
         : clipboard && "readTitle" in clipboard
           ? clipboard.readTitle?.bind(clipboard)
-          : undefined
+          : binding.platform === "windows"
+            ? options.readWindowsTitle
+            : undefined
     // The mux's own stored OSC 9;4 progress (#44175 B6); only the tmux adapter installs one.
     const readMuxProgress =
       clipboard && "readMuxProgress" in clipboard ? clipboard.readMuxProgress?.bind(clipboard) : undefined
@@ -2626,7 +2655,7 @@ export async function createOwnedTerminal(options: {
     const readOwnedWindowsRows =
       windowsTerminalPid !== undefined
         ? (geometry: { rows: number; cols: number }) =>
-            readWindowsTerminalRows({ pid: windowsTerminalPid, rows: geometry.rows })
+            readWindowsTerminalRows({ pid: windowsTerminalPid, rows: geometry.rows, appLabel: "Windows Terminal" })
         : wezTermExecutable !== undefined
           ? (geometry: { rows: number; cols: number }) =>
               readWindowsWezTermRows({
@@ -3339,7 +3368,22 @@ export async function createOwnedTerminal(options: {
           }
           const doubled = renditions?.refusal()
           if (doubled !== undefined) return { status: "refused", reason: doubled }
-          return readWindowsTerminalText({ pid: windowsTerminalPid, cols: geometry.cols, rows: geometry.rows })
+          // This process's own console buffer, the route the ownership witness already proves, not a
+          // window found by handle: two same-sized surfaces of one app cannot be told apart by the
+          // window route, and the read then picks the wrong one.
+          const host = await readConsoleHostCells()
+          if (host.status === "refused") return { status: "refused", reason: host.reason }
+          return {
+            status: "read",
+            app: "windows-terminal",
+            cells: {
+              cols: host.grid.cols,
+              rows: host.grid.rows,
+              text: host.grid.text,
+              paddedRows: [],
+              droppedLines: 0,
+            },
+          }
         },
       }),
       ...(readOwnedWindowsRows !== undefined && {

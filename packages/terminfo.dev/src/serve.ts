@@ -1111,6 +1111,12 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
               return result.frame
             },
           })
+          process.stderr.write(
+            `text qualification: ${String(textQualification.grid.rows)}x${String(textQualification.grid.cols)}, ` +
+              `${textQualification.shapes
+                .map((shape) => (shape.reason === undefined ? `${shape.shape}=ok` : `${shape.shape}=${shape.reason}`))
+                .join("; ")}\n`,
+          )
         }
         // One qualification, called from exactly one of the two points.
         if (disposeQualifiedWindow) finishCapture = qualify
@@ -1953,6 +1959,14 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       if (darwinTitleRead !== read) throw new Error("Darwin window title capture owner changed during read")
       return title
     }
+    let windowsTitleRead: TermProbeSource["readTitle"]
+    const readWindowsTitle = async (): Promise<string> => {
+      const read = windowsTitleRead
+      if (!read) throw new Error("Windows window title read has no installed capture owner")
+      const title = await read()
+      if (windowsTitleRead !== read) throw new Error("Windows window title capture owner changed during read")
+      return title
+    }
     const installDarwinCapture = async (terminal: OwnedTerminal) => {
       darwinTitleRead = undefined
       const nativeEditorRead = ["cursor", "com.microsoft.VSCode"].includes(terminal.hostedAppId ?? "")
@@ -2010,6 +2024,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       )
     }
     const installWindowsCapture = async (terminal: OwnedTerminal) => {
+      windowsTitleRead = undefined
       if (!captureDirectory) {
         captureInstallationRefusal = `Verified ${kind} screenshot capture requires TERMINFO_CAPTURE_DIRECTORY to retain its evidence`
         return
@@ -2024,6 +2039,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
         },
         onRetained,
       })
+      windowsTitleRead = windowsCapture.readTitle
       installPixelCapture(windowsCapture, undefined, undefined, windowsCapture.windowId)
     }
     if (captureDirectory && process.platform === "linux") {
@@ -2477,6 +2493,7 @@ export async function collectProbeRun(options: ProbeCollectionOptions = {}): Pro
       )
     } finally {
       darwinTitleRead = undefined
+      windowsTitleRead = undefined
       try {
         await ownedTerminal?.dispose()
       } finally {
