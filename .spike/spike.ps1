@@ -12,12 +12,16 @@ $root = $PSScriptRoot
 $app = Join-Path $root 'app'
 $src = Join-Path $root 'seam-launch/tools/seam-launch'
 
-# A 32-hex session token, exactly as the release harness mints one. It is the
-# pipe's credential: the pipe is named after it and only this user may connect.
-$token = -join ((1..32) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
+# A 32-hex run id and a 32-hex session token, as the release harness mints them.
+# The token is the seam pipe's credential: the pipe is named after it and only
+# this user may connect. The run id names the private daemon pipe.
+$hex = { -join ((1..32) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) }) }
+$runId = & $hex
+$token = & $hex
 
-# The identity descriptor seam-launch insists on: the same schema the release
-# harness writes. Nothing here is a secret; it says which run this instance is.
+# The identity descriptor: the schema the release harness writes. Nothing here
+# is a secret; it says which run this instance is. seam-launch reads it from
+# the CALLER's environment and refuses it in -Set ("seam-launch owns it").
 $identity = [ordered]@{
     v        = 1
     scenario = 'terminfo hosted measurement: seam-launch spike'
@@ -29,13 +33,32 @@ $identity = [ordered]@{
     verdict  = 'pending'
 } | ConvertTo-Json -Compress
 
-$exe = Join-Path $app 'Wintty.exe'
-$envArgs = @{
-    WINTTY_TEST_SEAM       = $token
-    WINTTY_TEST_SEAM_INPUT = '1'
-    WINTTY_TEST_IDENTITY   = $identity
+# A complete isolated run, the same shape the measurement workflow already
+# builds: every root under one temp directory, a private daemon pipe carrying
+# the run id. seam-launch examines the child's effective environment and
+# refuses an incomplete one (exit 8).
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('wintty-terminfo-spike-' + [guid]::NewGuid().ToString('N'))
+$stateRoot = Join-Path $tempRoot 'state'
+foreach ($d in $tempRoot, $stateRoot, (Join-Path $tempRoot 'wintty'), (Join-Path $tempRoot 'sessiond/data'), (Join-Path $tempRoot 'sessiond/logs'), (Join-Path $tempRoot 'sessiond/bin')) {
+    New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
+$envArgs = @{
+    WINTTY_TEST_SEAM           = $token
+    WINTTY_TEST_SEAM_INPUT     = '1'
+    WINTTY_TEST_CONFIG         = '1'
+    WINTTY_TEST_RUN_ID         = $runId
+    WINTTY_STATE_BASE          = $stateRoot
+    XDG_CONFIG_HOME            = $tempRoot
+    XDG_STATE_HOME             = (Join-Path $stateRoot 'xdg-state')
+    XDG_CACHE_HOME             = (Join-Path $stateRoot 'xdg-cache')
+    WINTTY_SESSIOND_PIPE       = "\\.\pipe\winttyd-test-$runId"
+    WINTTY_SESSIOND_DATA_DIR   = (Join-Path $tempRoot 'sessiond/data')
+    WINTTY_SESSIOND_LOG_FILE   = (Join-Path $tempRoot 'sessiond/logs/sessiond.log')
+    WINTTY_SESSIOND_BIN_DIR    = (Join-Path $tempRoot 'sessiond/bin')
+}
+$exe = Join-Path $app 'Wintty.exe'
 
+$env:WINTTY_TEST_IDENTITY = $identity
 . (Join-Path $src 'seam-launch.ps1')
 $child = Invoke-SeamLaunch -FilePath $exe -ArgumentList @('-e', 'cmd.exe', '/c', 'exit') -Set $envArgs -LauncherSource $src
 
