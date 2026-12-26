@@ -1,0 +1,19 @@
+<Project>
+
+  <!--
+    The targets half of the same cut, for the same reason as
+    Directory.Build.props beside this file:
+    MSBuild stops at the first Directory.Build.targets it finds, so
+    windows/Directory.Build.targets - build-info generation, signing
+    steps, the feature-flag imports - never applies to this tool.
+
+    The wrapper builds with -p:ImportDirectoryBuildTargets=false, so the
+    door has never been compiled against those targets; an in-tier
+    `dotnet test` would otherwise be the first build to try, and act 5 of
+    scripts/smoke-2838-founder-scenario.ps1 is that in-tier run. Keeping
+    both chains cut means the tool has one definition, not two.
+
+    Do not import the file above this one.
+  -->
+
+</Project>

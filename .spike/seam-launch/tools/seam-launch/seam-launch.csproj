@@ -1,0 +1,82 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The seam-launch tool: the one door every seam launch goes through.
+    A harness that starts an app instance with the test seam goes
+    through this exe, which checks the instance's identity descriptor
+    (WINTTY_TEST_IDENTITY, the schema the release harness writes),
+    adds the launch proof the app checks (Ghostty/Testing/SeamLaunchProof.cs,
+    linked below so the app and the tool compile the same source), and
+    creates the child SUSPENDED. It hands the child's process and thread
+    handles to the calling harness (duplicated into it) and never resumes
+    the child itself. Given the job option, the child is put in the caller's job before
+    anything is handed back; the caller resumes.
+
+    Deliberately NOT in Ghostty.sln: a sln edit collides with every tier's
+    0001 sln patch at the next pin advance (the seam-video and
+    windows/scripts/lib/WindowCapture/ precedent).
+
+    The tool is test-only infrastructure: it ships in no payload and must
+    never change product behaviour. The proof file it links is compiled into
+    the app only under TESTSEAM, so a release build contains none of it.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>SeamLaunch</RootNamespace>
+    <AssemblyName>seam-launch</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <!--
+      The proof source is wrapped in #if TESTSEAM for the app's sake; this
+      tool exists only to compute it, so it always defines the symbol.
+      The app's module initializer (SeamLaunchProofCapture) is in its own
+      file, Ghostty/Testing/SeamLaunchProofCapture.cs, which this project
+      never links: the tool cannot compile it, so no define marks the tool.
+    -->
+    <DefineConstants>$(DefineConstants);TESTSEAM</DefineConstants>
+    <!--
+      Nothing here is localized or culture parsed: the stdout line is data a
+      harness parses, and the stderr lines are diagnostics.
+    -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      The ONE source of the proof, shared with the app. Link ONLY this file:
+      the app's capture (SeamLaunchProofCapture.cs) is a sibling that must
+      stay out of the tool.
+    -->
+    <Compile Include="..\..\Ghostty\Testing\SeamLaunchProof.cs" Link="SeamLaunchProof.cs" />
+    <Compile Include="..\..\Ghostty.Core\Testing\TestIsolation.cs" Link="TestIsolation.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The pure parts (parsing, quoting, the environment block) are tested directly. -->
+    <InternalsVisibleTo Include="seam-launch.tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      The xUnit project sits INSIDE this project's directory (the seam-video
+      layout), so the default **/*.cs glob would pull the test sources into
+      the tool build. Remove them here; the tests project references them.
+    -->
+    <Compile Remove="seam-launch.tests\**" />
+  </ItemGroup>
+
+  <!--
+    The lock file is part of this project's contract, as for seam-video:
+    RestoreLockedMode makes a restore that would change packages.lock.json
+    fail instead of rewriting it.
+  -->
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode>true</RestoreLockedMode>
+  </PropertyGroup>
+
+</Project>

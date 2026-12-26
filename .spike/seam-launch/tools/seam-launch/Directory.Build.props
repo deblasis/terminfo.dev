@@ -1,0 +1,35 @@
+<Project>
+
+  <!--
+    An empty Directory.Build.props, and that is the whole point: MSBuild
+    walks up from a project and stops at the FIRST Directory.Build.props it
+    finds, so this file cuts the chain that would otherwise reach
+    windows/Directory.Build.props in a materialised tier.
+
+    Why it has to be cut: that file's
+    sdk-band-package-pins patch (0491) adds two PackageReferences to EVERY
+    project under windows/ -
+
+      Microsoft.DotNet.ILCompiler (10.0.15)
+      Microsoft.NET.ILLink.Tasks (10.0.15)
+
+    They exist for the app, which is published with AOT and trimming. This
+    tool is neither: it is a plain net10.0-windows console exe with its own
+    lock file, and its committed packages.lock.json declares no packages at
+    all. RestoreLockedMode=true then sees a graph two packages larger than
+    the lock and fails NU1004, which is exactly what a `dotnet test` in the
+    tier did: the seam suite's own project could not restore.
+
+    The wrapper (seam-launch.ps1) never hit this because it builds with
+    -p:ImportDirectoryBuildProps=false. An in-tier `dotnet test` does not
+    pass that flag, and it must not have to: a developer running the suite
+    from the materialised tree is a supported path, and act 5 of
+    scripts/smoke-2838-founder-scenario.ps1 runs exactly that. With this
+    file in place both build paths evaluate the same project.
+
+    Nothing here may ever import the file above it. If the tool some day
+    needs a property from the tier, copy that property in explicitly, so
+    the lock and the graph stay one decision.
+  -->
+
+</Project>
