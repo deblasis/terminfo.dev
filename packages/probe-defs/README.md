@@ -1,0 +1,378 @@
+# Probe definitions and collected evidence
+
+`@terminfo/probe-defs` defines the probes Terminfo runs, the observations they retain,
+and the records shared by collectors and readers. Start with the
+[probe registry](src/index.ts) to find a definition or
+[the result guide](../../docs/how-it-works/how-to-read-a-result.md) to interpret a
+published cell.
+
+A feature's callback and its row in [the feature catalogue](../../content/features.json)
+own the grading rule. The row's `probe` field describes the stimulus and the evidence
+that decides it. Change the callback and that criterion together. The catalogue's
+`probeStatus` and `probeStatusReason` describe features that cannot be graded by an
+automated probe.
+
+Use source code to troubleshoot a probe. Only observations from the probe's run decide a
+measured result.
+
+```text
+feature and callback → collector → ordered call log → replay → recorded result
+recorded result → canonical run reader → selected evidence → published cell
+```
+
+## Vocabulary and current code
+
+[The record types](src/types.ts) define the names shared by the code, evidence and this
+guide. These terms map to the implemented identifiers. A proposed rename or refactoring
+is a separate change to that model.
+
+| Term           | What it identifies                                                                                                                                                                                           |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Probe subject  | The exact terminal app, library or multiplexer at its recorded path, OS and version. `ProbeSubject.kind` is `term`, `lib` or `mux`.                                                                          |
+| Term feature   | A behaviour identified by `featureId`. A `ProbeDefinition` supplies its library or terminal callback. A mux uses the terminal path.                                                                          |
+| Probe source   | The source of answers, either a live subject or a retained trace. Schema 4 trace references bind the artifact to its capture run, suite and source revision.                                                 |
+| Probe trace    | The ordered record of a probe's captured calls and observations, with references to other evidence. Replayable calls use the canonical log. The run can also retain private or live-only apparatus evidence. |
+| Test           | One required condition with its status and assertion references. Callbacks provide `ProbeTestInput` and the record stores `ProbeTestResult`.                                                                 |
+| Assertion      | An expected-versus-observed comparison. `ProbeAssertion` records polarity separately from its observation type.                                                                                              |
+| Probe result   | The result of one probe on one subject. The callback returns `ProbeCallbackResult` and the run stores `ProbeResult`.                                                                                         |
+| Feature result | The result selected across eligible evidence for a feature and context. Release scope and placement determine where it may appear.                                                                           |
+
+The assertion type names the deciding read.
+
+- `query_reply` reads a query response.
+- `buffer_state` reads cells, cursor or mode state.
+- `screenshot` reads captured pixels.
+- `input_bytes` reads the bytes received after an input event.
+- `clipboard` reads what a clipboard write installed.
+- `process_environment` reads an allowlisted export from the verified terminal child.
+- `notification` reads a notification from an independent observer carrying the run
+  nonce.
+
+Setup and stimulus writes retain their order and bytes. They supply context for
+assertions about what the subject subsequently did.
+
+## Per-probe source and runtime comparisons
+
+The [manifest writer](../admin/versions.ts) records per-probe identity in
+`collector.probeDigests`. The ordered registry supplies the declaring module. The
+manifest separates the definition digest (`own`), the declaring-module closure
+(`closure`) and kind-specific static execution facts (`execution`). Preserve callback
+and wrapper order when changing registration.
+
+Compare only facts recorded with compatible algorithms. Older manifest versions can
+leave execution identity unknown. A declaring-module change can affect several probes
+even when their own definitions hash the same. The
+[selected-result reader](../../docs/data/selected-results.ts) compares the source and
+runtime separately and preserves the run's measured suite. It can identify differences
+with a partial runtime receipt. Runtime equality requires the fields that establish a
+match. App and mux execution derivation refuse an unaccounted external input by name.
+Library manifests record unknown execution identity with the reason. Engine identity by
+itself cannot attest to resources dynamically loaded during a probe.
+
+## From definition to recorded result
+
+1. Resolve the feature in the [registry](src/index.ts) and read its criterion in the
+   catalogue.
+2. Choose the callback arm for the recorded subject and the source that can supply its
+   required observations.
+3. Run the callback inside the collector with the geometry, ownership and read
+   prerequisites established for that route.
+4. Retain the ordered call log and replay it through the same callback. Record the
+   resulting tests and observations through [`recordExecutedProbe`](src/helpers.ts).
+5. Send the stored record through the
+   [canonical run reader](../run-parser/src/index.ts). Keep coverage, execution-only
+   information and measured results distinct at the publication boundary.
+
+`ProbeDefinition.lib` and `.term` hold the library and terminal callbacks. A null callback
+arm is absent. `libAssertionType` and `termAssertionType` declare the deciding observation
+class for an arm. A null declaration means the arm runs without a typed deciding
+observation. An undefined declaration means its type is still undeclared. A library arm can
+use `{ when, then, otherwise }` to select an allowed set for the measured source. The
+collector evaluates that predicate before the callback. A retained observation or assertion
+carries a single concrete type. The run stores that type only when an observation supplies
+it.
+
+The [headless collector](../probes/headless-batch.ts) and
+[native collector](../terminfo.dev/src/probes/unified.ts) retain an ordered
+`viprobe.call-log` v1 artifact for each executed probe. The headless repeat retains its
+own log under `collector.repeatCallLog.<id>`. The record uses the result of offline
+replay. The replay reader validates artifact bindings and passes the observations
+through the callback and the shared grader. A capture can retain private feeds or
+apparatus data outside the publishable log. Those inputs remain separately bound to the
+run, and an offline comparison names any missing evidence.
+
+Collection stores raw replies as inline strings.
+[Corpus placement](../admin/corpus-placement.ts) may externalize a large reply's JSON
+literal as a SHA-256 reference in `content/raw-replies/`. The
+[artifact reader](../admin/raw-reply-artifacts.ts) verifies and restores the exact bytes
+before the stored run is decoded. Missing or altered artifacts fail by name.
+
+The approved callback contract supports measured, coverage and execution-only results. A
+control can prove that a route executed while leaving the feature unmeasured. Supply a
+deciding comparison for a measured result. Preserve the reason when the route cannot
+make that comparison.
+
+## Evidence, capture and assertion
+
+The callback owns its criterion and required controls. Observe the exact subject through
+the declared route and retain the evidence needed to reconstruct the decision. In
+particular, confirm the expected reference changes before treating a target that stayed
+the same as a negative.
+
+The [capture route guide](../../docs/capture-routes.private.md) covers launch ownership,
+pixel calibration, TTY and clipboard controls, mux boundaries, and native qualification.
+The [region readback implementation](src/region-readback.ts) owns the frame rules.
+
+- Tie reads and writes to the verified terminal, pane or child in this run.
+- Keep a measured declaration that an observation is unavailable separate from a failed
+  attempt to reach a reader.
+- Retain the reason for a failed control, missing read, unqualified route or
+  inconclusive comparison.
+- Restore the state the route changes and retain the limits of what restoration proves.
+- A text colour that no reply can show back needs a picture of it. Without one the row calls
+  `refuseLaterCaptures`: the run takes no later picture and says why. Such rows run after the
+  other picture rows, except the ones that can cover or resize the window (`scheduleAppProbes`).
+- A colour reset (OSC 104, 110, 112) can be decided by pictures of the same cells in one run: before
+  the set, after it, and of a sample painted again behind the reset. Like the first is Supported,
+  exactly the second is Unsupported, anything else is no result (`resetPictureResult`). The set must
+  show and the made-up OSC must not, and the row must not have set the colour before its first picture.
+  Inside a multiplexer these pictures give no result, except OSC 112's Supported from the cursor cell.
+- Qualify actual native observations separately from hermetic source tests.
+
+Geometry, masks, normalization, tolerance and fallback order are part of the route or
+callback that uses them. A title match, input dispatch, collector bus or child reply can
+be a prerequisite without deciding the claimed feature. The catalogue row and callback
+say what wins when several genuine observations disagree.
+
+Pixel frames and text-cell frames have distinct rectangles and digests. For a declared
+pixel criterion, the region reader qualifies the same crop with a space → glyph → space
+→ glyph paint witness. It retains the digests supporting the assertion and names missing
+geometry, freshness or reference evidence. A retained image can be opened for inspection
+while the corresponding test remains pending.
+
+Decided App and mux visual results generally require both the row's own matching pixel
+frame and a deciding `screenshot` assertion. [`finalizeVisualResult`](src/sgr.ts) handles
+the four Screen underline-colour branches decided by the outer terminal's command record.
+
+For Apps and muxes, `cursor.shape` measures the cursor cell in controlled screenshots.
+A usable DECRQSS style reply alone leaves the result at `probe-todo`, whether it matches
+or differs from the requested style. Without a screenshot, a missing or unusable
+reply leaves the result at `probe-invalid` and preserves the failed query evidence.
+
+For Apps and muxes, `extensions.truecolor` uses the pixel controls for `sgr.fg.truecolor`.
+A matching or mismatching DECRQSS reply stays in the record. Without a deciding
+screenshot from that run, the result stays at `probe-todo`. Libraries use the two
+foreground cell samples.
+
+Library SGR decisions describe the measured cells. See the
+[contributor guide](../../docs/contribute.md#what-a-probe-can-establish) for the boundary
+between cell state and rendered pixels.
+
+Text-frame observers use the
+[shared recipe and witness table](src/text-qualification.ts). The run retains its recipe
+and raw witnesses. New suites use version 2. Version 1 qualifies only the recorded macOS
+snapshot. Unknown versions or recipes remain readable as evidence and cannot qualify a
+text frame. The canonical parser checks the declared context against the same table.
+Version-specific launch, ownership, geometry and cleanup belong to the
+[capture route guide](../../docs/capture-routes.private.md) and the relevant collector.
+Text frames carry no cell attributes.
+
+Window-footprint cells are graded only under a process-owned basis: the collector issues a
+grant for the whole instance the run started, never for one window. A `window` footprint
+records the reach a cell has, not a grant. See
+[Mutation scope and restoration](../../docs/capture-routes.private.md#mutation-scope-and-restoration).
+
+## How execution becomes status
+
+Observation outcomes are `supported`, `unsupported`, `inconclusive` and `error`.
+
+Recorded probe statuses are `supported`, `unsupported`, `untestable`, `probe-todo`, `probe-invalid` and `probe-conflict`.
+
+[`recordExecutedProbe` and `finalizeProbeResult`](src/helpers.ts) own the fold. Explicit
+valid tests carry their own status and reasons. An invalid test takes precedence over a
+conflict, and a recorded contradiction takes precedence over pending tests. Missing
+capture and coverage-only observations remain open.
+
+Unsupported requires an observed negative and a passing control on the same path in the
+same run. Silence can decide Unsupported only when the control replied on that path.
+Without a passing control, an undecided observation stays PROBE TODO. The zero-reply
+library path records [`NO_SAME_PATH_CONTROL`](src/helpers.ts). A probe leaves the
+feature's implementation to the subject.
+
+A declared Untestable result uses [`declaredUntestableResult`](src/helpers.ts) and retains
+the callback's required evidence. The reason names the cause using **passed to the app**,
+**no way**, **no setup** or **no observer**. A step blocked by an Unsupported prerequisite in
+the same run names that prerequisite and its recorded result under **no setup**. A plain
+inconclusive observation stays unmeasured.
+
+On Windows, the [capture writer](../terminfo.dev/src/capture-writer.ts) keeps an app
+or mux result at PROBE TODO when the console host could have answered, filtered the
+commands, or redrawn the screen. The recorded observations remain with the result.
+A positive query reply attributed to the terminal can decide the result. The hold
+exempts `conhost`'s own measurements and the backend-only `reset.method`, which is
+Untestable in apps and muxes on every OS.
+
+For the App colour reset route, only an unchanged measured setup qualifies for the
+**Untestable (no setup)** declaration. The callback retains the attempted set and its
+readback as evidence for that reason. [Colour reset implementation](src/extensions.ts)
+
+After a verified temporary change, OSC 104, 110, 111, and 112 are Supported when
+the original colour returns and Unsupported when the temporary colour remains. A
+third colour leaves the result at PROBE TODO because it may be the configured default.
+
+The Kitty graphics transmit query can use two fenced silences where the library
+route exposes both replies. The transfer and the canonical graphics query each
+need their own DA1 control. A route that supplies neither measurement leaves
+transmit at PROBE TODO. Display still requires an image that the probe can place.
+
+Default tmux needs a printed forwarding control through its own pane for OSC 701,
+702, 776 and 7770. The absence of a forwarded title leaves these rows at PROBE TODO.
+
+A multiplexer answers the DA1 sentinel itself. Inside any multiplexer, a matched reply to
+an OSC colour query, a plain OSC query or the OSC 99 query that arrives after that DA1
+answer was passed on and answered by the outer terminal, so the result stays at PROBE TODO.
+A colour reset whose starting colour returns in such a reply stays at PROBE TODO as well;
+a colour that stays changed after the reset is still Unsupported.
+`TermProbeSource.insideMultiplexer` carries the fact for all four multiplexers; `mux`
+names only tmux and Screen.
+
+A key or click goes through the window system and can overtake a mode switch written just
+before it. So the collector asks the cursor position before it presses a key, clicks, moves
+the pointer or drags, and presses only after the answer. The question goes out before a
+press-and-read is armed, or before a press that no read waits for, and never while a read is
+open. With no answer nothing is pressed, and the result stays at PROBE TODO with the reason
+`POSITION_UNANSWERED`. Inside a multiplexer the multiplexer answers, which shows only that
+the multiplexer itself has read the switch. Focus changes, window resizes and the viewport
+route get no question.
+
+A flags reply shows only that a terminal stored a Kitty keyboard setting. The six Kitty
+keyboard rows and `input.csi-u` therefore decide by a key. `keyUnderKittyFlags` presses a
+plain a as the control, pushes the row's flags, presses the one key in `KITTY_KEY_CHECKS`
+that shows that setting's effect, and reads its bytes: the changed form is Supported, the
+old form is Unsupported, and a key that never arrives is PROBE TODO. A row's changed form
+covers every right way to send its key, not one terminal's way: a modifier field written
+out as 1, and a release that names whichever modifiers were still held. A run with no key
+route records PROBE TODO with the reason "The terminal stored the setting; no key was
+pressed." and the host gap `no-owned-input-route`. A library records the same reason
+without a host gap, because it has no keyboard. A flag the terminal does not store stays
+Unsupported without a key.
+
+The default recorder leaves `FrameUnavailable` and coverage at PROBE TODO. Errors and
+diagnostics become PROBE INVALID. The callback can attach a validated explicit test to
+an inconclusive observation. A retained, fenced silence can decide Unsupported when a
+qualified sentinel reaches its grace window. A silence is the DA1 answer and nothing else
+(`onlySentinelAnswered`): bytes that start a reply and cannot be read are PROBE INVALID,
+never Unsupported. A terminal may also send its reply with the DA1 answer inside it. xterm
+does so for an OSC 52 read, because it fetches the clipboard while it already answers DA1;
+that read takes one complete DA1 answer out of the reply before reading it. The recorder's
+`switchable` rule would make that same silence PROBE INVALID. The
+[catalogue reader](../catalog/src/index.ts) currently
+refuses every declared silence rule until the suite manifest carries it to the collectors.
+For XTGETTCAP, a refused terminal name followed by silence on the color count stays To do.
+Both replies are retained. A valid color count still establishes support.
+Untestable still uses its separate declared-result path.
+
+The canonical reader decodes stored results through
+[run-parser](../run-parser/src/index.ts). The result may later contribute to the public
+[status categories and API](../../docs/api.md#five-recorded-statuses). Keep the status
+of an execution, an individual test, a recorded probe and a displayed feature distinct
+when explaining a result.
+
+The [feature rollup](../../docs/data/release-scope.ts) uses observed results. One
+conflicting probe or disagreement among decided probes produces PROBE CONFLICT at
+feature level. Otherwise the strongest agreeing decision wins. In the absence of a
+decision, the rollup checks for invalid evidence, then for a pending or unobserved
+result. Untestable requires the remaining observations to be Untestable.
+
+[Catalogue coverage](../../docs/data/probe-status.ts) describes the available
+definitions, with labels such as automated, partial and manual. Terminal progress uses
+tiers 0 missing, 1 incomplete, 2 broken and 3 done. A scored TODO gives tier 1. With
+coverage complete, a scored INVALID or CONFLICT gives tier 2. Colour depth is tracked
+separately.
+
+For feature-specific sent bytes, same-run comparison order, error precedence and version
+limits, use the feature's registry entry and catalogue row. A missing observer does not
+produce a synthetic negative. A real measured absence only decides the statuses its
+callback declares.
+
+## Collector routes and persistence
+
+[Selected collection](../../docs/collect-selected-probes.md) explains how to select a
+context and probe IDs.
+[The private capture guide](../../docs/capture-routes.private.md#existing-route-entry-points)
+lists the route entry points and runtime prerequisites.
+
+| Route    | Execution and persistence                                                                                                                                            |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Headless | [Admin Termless](../admin/src/termless.ts) calls the [headless collector](../probes/collect-headless.ts). Isolated engine workers retain private runs.               |
+| App      | [The App launcher](../admin/src/app.ts) starts an owned terminal and daemon. The retained response includes launch and measured identity evidence.                   |
+| Server   | [The daemon route](../admin/src/server.ts) starts or contacts a daemon. [The server](../terminfo.dev/src/serve.ts) owns `collectProbeRun` and uses the native batch. |
+| Inline   | [The inline route](../admin/src/here.ts) calls `collectProbeRun`, finalizes the draft and prints the run or summary. Placement is a separate operation.              |
+| Mux      | [The mux route](../admin/src/mux.ts) runs the daemon inside the multiplexer and supplies its intended configuration to the writer.                                   |
+
+Multiplexer expectations describe where the stimulus and observer are routed.
+`pass-through` sends the stimulus to the outer terminal and returns its reply to the
+pane. `mux-answered` covers tmux answering from its own state or consuming the stimulus
+without a reply. `unresolved` means the route has yet to be established at the pin. The
+[owned-terminal collector](../terminfo.dev/src/owned-terminal.ts) binds ownership to the
+proved attached client and capture pane before reading native evidence.
+
+The registry's `resolveProbeIds` handles selection across collectors. Selection changes
+the callback schedule while an initialized draft retains its catalogue and original
+suite hash. `collector.selection` captures intent, `collector.selectionSource` records
+cohort or explicit provenance, `collector.cohortMissingIds` records cohort IDs omitted
+by an explicit list, and `collector.collectionAttempt` records the start and outcome.
+Older records without the source read as unknown. A repeated selection preserves
+attempted results, labels untouched unselected rows, and restores the reason for
+selected rows yet to start. The [canonical draft reader](../run-parser/src/index.ts)
+accepts the writer's defined empty shape and annotations without rewriting historical
+captures.
+
+Record the suite, subject, source, run identity and applicable launch and collection
+facts before comparing a result. Reader rules distinguish a captured run from an
+initialized empty draft, and stored source identities from claims about runtime
+equality. A missing or malformed declared artifact produces a named read failure.
+
+`terminfo report --reassert <run.json...> [--json]` reads retained logs offline through
+the row's callback and grader. It reports agreement, disagreement, incomplete and
+not-comparable rows. A missing canonical log is incomplete. Live-only apparatus inputs
+are named when the offline route cannot compare them.
+
+The [capture writer](../terminfo.dev/src/capture-writer.ts) compares intended ID and
+version with known measured values, preserves the measured identity and retains
+`intendedSubject` separately. `subject.kind` comes from the intended context. The writer
+receives the source and suite explicitly. The cited manifest records each catalogue
+entry's `catalogEntrySha256`.
+
+[The collected-run writer](../admin/src/collected-run.ts) retains the private response
+and normalized snapshot before any placement. Explicit App and mux `--output` stops
+after private retention. Default App, mux and server collection also asks
+[corpus placement](../admin/corpus-placement.ts) to verify and place the run, trusted
+suite and cited artifacts. Release collection remains private. The
+[public result reader](../../docs/data/public-results.ts) and
+[release scope](../../docs/data/release-scope.ts) determine which placed records are
+eligible to publish. The package and repository instructions govern changes to served
+results.
+
+## How a collected run becomes a measured cell
+
+The [remeasure route](../admin/src/termless.ts) reads the collector's `collection.json`,
+parses every named run with its suite and copies its feature IDs and recorded statuses.
+The [retention writer](../admin/src/remeasure-runs.ts) saves `cells.json` or
+`cells.partial.json`. Failed engine runs remain explicit refusals. An empty capture
+supplies no measured cells. Incomplete output stays distinct from a complete collection.
+
+New headless collections retain their schema 4 suite declaration once before workers
+start. `collection.json` names the private `suites/<probeHash>.json` file with
+`suiteManifest`. The [working-run reader](../../docs/data/working-runs.ts),
+[private report](../admin/src/report.ts) and [Termless tool](../admin/src/termless.ts),
+and [unplaced-run selection reader](../../docs/data/write-selection.ts) all read the
+declared suite. Readers that accept a private pass or working run confine its manifest
+path to the producer's directory. The canonical reader checks suite identity. A declared
+file that cannot be read or validated fails by name. Legacy runs keep the trust and
+diagnostics their format supplies.
+
+The working-run reader serves private, unreviewed evidence. Selected results, public
+results, admission and release scope continue to consume their own accepted corpus
+authorities. Retaining a private suite manifest preserves readability after source
+changes.

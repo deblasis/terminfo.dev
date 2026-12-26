@@ -1,0 +1,33 @@
+{
+  "name": "@terminfo/probes",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@terminfo/probe-defs": "workspace:*",
+    "@terminfo/run-parser": "workspace:*",
+    "@termless/alacritty": "0.15.2",
+    "@termless/core": "0.15.2",
+    "@termless/ghostty": "0.15.2",
+    "@termless/ghostty-native": "0.15.2",
+    "@termless/kitty": "0.15.2",
+    "@termless/libvterm": "0.15.2",
+    "@termless/vt100": "0.15.2",
+    "@termless/vt100-rust": "0.15.2",
+    "@termless/vt220": "0.15.2",
+    "@termless/vterm": "0.15.2",
+    "@termless/wezterm": "0.15.2",
+    "@termless/xtermjs": "0.15.2",
+    "loggily": "0.14.0",
+    "viprobe": "workspace:*",
+    "vt100.js": "0.17.0",
+    "vt220.js": "0.17.0",
+    "vterm.js": "0.17.0"
+  },
+  "devDependencies": {
+    "vitest": "5.1.2"
+  }
+}

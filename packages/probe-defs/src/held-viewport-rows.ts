@@ -1,0 +1,741 @@
+import { notTestedResult } from "./helpers.ts"
+import { sourceRandomUUID } from "./source-clock.ts"
+import type {
+  HeldViewportCandidate,
+  HeldViewportFrame,
+  HeldViewportReading,
+  ObservationFrame,
+  ProbeCallbackResult,
+  ProbeSubject,
+  ReadHeldViewport,
+  ReadViewportReference,
+  TermProbeSource,
+} from "./types.ts"
+
+/** Two hosted editor launches still need an owned OSC 720 viewport observer (#44175). */
+export function isEditorOsc720ObserverGap(
+  featureId: string,
+  reason: string | undefined,
+  subject: (Pick<ProbeSubject, "kind" | "id" | "os"> & Partial<Pick<ProbeSubject, "version">>) | undefined,
+): boolean {
+  return (
+    featureId === "extensions.osc720-scroll-up" &&
+    reason === "no pane read on this app" &&
+    subject?.kind === "term" &&
+    subject.os === "macos" &&
+    ((subject.id === "com.microsoft.VSCode" && subject.version === "1.147.0") ||
+      (subject.id === "cursor" && subject.version === "3.32.4"))
+  )
+}
+
+/**
+ * Hosted macOS Alacritty 0.17.0's default ScrollToTop / ScrollPageUp bindings, the first route whose endpoint
+ * behaviour is bound (@cto 1154). owned-terminal.ts installs exactly this string.
+ */
+export const ALACRITTY_0_17_VIEWPORT_ROUTE =
+  "hosted alacritty 0.17.0 default bindings (shift+Page_Up/Page_Down/Home/End), keys-only CGEvent"
+
+/** The Linux xterm 411/412 route: its launch declares the two steps xterm leaves unbound (34632). */
+export const XTERM_411_VIEWPORT_ROUTE =
+  "xterm container launch viewport keys (XTerm*VT100.Translations #override Shift<Key>Home/End)"
+
+/** Linux Alacritty 0.17.0's own default bindings, pressed through the container's XTEST adapter (34278). */
+export const LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE =
+  "linux alacritty 0.17.0 default bindings (shift+Page_Up/Page_Down/Home/End), XTEST"
+
+/**
+ * Hosted macOS Ghostty 1.4.0: each step is the app's own action through its AppleScript `perform action`, so the
+ * view moves by the app's action API, not a key press. The literal name stays in every cell's evidence
+ * (#37249, @cto f584ccea 1).
+ */
+export const GHOSTTY_1_4_VIEWPORT_ROUTE =
+  "hosted ghostty 1.4.0 AppleScript perform action, no keys (scroll_page_up/scroll_page_down/scroll_to_top/scroll_to_bottom on the TTY-matched terminal)"
+
+/** Linux Ghostty 1.4.0's own default bindings through the container's XTEST adapter (#37249, @cto f584ccea 2). */
+export const LINUX_GHOSTTY_1_4_VIEWPORT_ROUTE =
+  "linux ghostty 1.4.0 default bindings (shift+Page_Up/Page_Down/Home/End), XTEST"
+
+/**
+ * The routes whose endpoint behaviour is bound, by exact identity (@cto 1154; the two Linux routes @cto a6ed9b08,
+ * 34278; the two Ghostty routes @cto f584ccea, #37249). An endpoint claim on any other route, including one whose
+ * name merely resembles these, stays TODO.
+ */
+const ENDPOINT_BOUND_ROUTES: ReadonlySet<string> = new Set([
+  ALACRITTY_0_17_VIEWPORT_ROUTE,
+  XTERM_411_VIEWPORT_ROUTE,
+  LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE,
+  GHOSTTY_1_4_VIEWPORT_ROUTE,
+  LINUX_GHOSTTY_1_4_VIEWPORT_ROUTE,
+])
+
+/** Rows the fixture needs: 10 lines of growth plus the empty-history line must stay below one screen. */
+export const HELD_ROWS_MIN = 13
+/** Lines of history a row writes beyond the empty-history line; at least this many retained is Supported. */
+const GROWTH = 10
+// rxvt-unicode takes a positive line count. An explicit zero clears scrollback.
+export const OSC720_SCROLL_UP = "\x1b]720;3\x07"
+/** total-lines and ED3 take about 18 raw frames and 10 key posts; the 30 s default wall is too short for them. */
+export const HELD_VIEWPORT_WALL_MS = 90_000
+
+type Hold = Parameters<ReadHeldViewport>[0]
+
+interface Reader {
+  readonly read: ReadHeldViewport
+  readonly reference: ReadViewportReference
+  readonly route: string
+}
+
+/** The lines the fixture wrote, oldest first, and where the last ED3 cut history: the model a reference paints. */
+class Fixture {
+  readonly lines: string[] = []
+  historyStart = 0
+  private next = 0
+
+  constructor(
+    private readonly ctx: TermProbeSource,
+    private readonly nonce: string,
+  ) {}
+
+  private line(tag: string) {
+    const text = `${this.nonce}-${tag}${String(this.next++).padStart(3, "0")}`
+    this.lines.push(text)
+    return text
+  }
+
+  /** RIS, ED3, cursor hidden for every frame, then one full screen of unique lines and no scroll. */
+  prepare() {
+    this.lines.length = 0
+    this.ctx.write("\x1bc\x1b[3J\x1b[?25l\x1b[H")
+    this.historyStart = 0
+    for (let row = 0; row < this.ctx.rows; row++) this.ctx.write(`${row === 0 ? "" : "\r\n"}${this.line("s")}`)
+  }
+
+  /** One more line at the bottom: the top screen line moves into history. */
+  displace(tag: string) {
+    const text = this.line(tag)
+    this.ctx.write(`\r\n${text}`)
+    return text
+  }
+
+  /** Reconstruct a previously observed fixture, including its history, before triggering a hold. */
+  rebuild(lines: readonly string[]) {
+    this.lines.length = 0
+    this.lines.push(...lines)
+    this.historyStart = 0
+    this.ctx.write("\x1bc\x1b[3J\x1b[?25l\x1b[H")
+    lines.forEach((text, index) => this.ctx.write(`${index === 0 ? "" : "\r\n"}${text}`))
+  }
+
+  /** Replay the one output line whose bottom view was observed before the hold, in exactly one write. */
+  output(text: string, synchronized: boolean) {
+    this.lines.push(text)
+    this.ctx.write(`${synchronized ? "\x1b[?2026h" : ""}\r\n${text}${synchronized ? "\x1b[?2026l" : ""}`)
+  }
+
+  /** ED3: the model forgets every line above the screen. */
+  eraseHistory() {
+    this.ctx.write("\x1b[3J")
+    this.historyStart = this.lines.length - this.ctx.rows
+  }
+
+  /** Lines in history now, per the model. */
+  get history() {
+    return this.lines.length - this.ctx.rows - this.historyStart
+  }
+
+  /** The screen a view `shift` rows above the bottom shows, given `length` lines written (the model at a bracket). */
+  view(length: number, shift: number) {
+    return this.lines.slice(length - this.ctx.rows - shift, length - shift)
+  }
+}
+
+interface Bracket {
+  readonly name: string
+  readonly reading: HeldViewportReading
+  /** Lines written when the bracket ran: its reference is painted from the model at that point. */
+  readonly length: number
+  readonly history: number
+}
+
+type Qualified = { readonly candidate: HeldViewportCandidate; readonly reference: HeldViewportFrame }
+
+/** Two pictures of the same place: the same measured region, with the same digest of its characters. */
+const sameView = (a: HeldViewportFrame, b: HeldViewportFrame) =>
+  a.regionDigest === b.regionDigest && JSON.stringify(a.regionRectangle) === JSON.stringify(b.regionRectangle)
+
+/** The heldViewportReadTodo branch's replacement: the reader, when this source installed one. */
+export function heldViewportReader(ctx: TermProbeSource): Reader | undefined {
+  const read = ctx.readHeldViewport
+  const reference = ctx.readViewportReference
+  const route = ctx.viewportScroll?.route
+  return read && reference && route !== undefined ? { read, reference, route } : undefined
+}
+
+const todo = (reason: string, state: object): ProbeCallbackResult => ({
+  ...notTestedResult(reason, state),
+  tests: [{ id: "criterion", status: "probe-todo", reason }],
+})
+
+function decided(
+  outcome: "supported" | "unsupported",
+  note: string,
+  expected: string,
+  evidence: readonly Qualified[],
+  state: object,
+): ProbeCallbackResult {
+  // Two brackets at the same point share one painted reference, and an already-held read's b0 is the reference
+  // it bound to: each frame is cited once.
+  const target = evidence.at(-1)?.candidate.held[0]
+  return decidedFrames(
+    outcome,
+    note,
+    expected,
+    evidence.flatMap(({ candidate, reference }) =>
+      [candidate.b0, ...candidate.held, candidate.b1, reference].map((frame) => frame.recorded),
+    ),
+    target?.recorded,
+    { ...state, held: target?.ref, reference: evidence.at(-1)?.reference.ref },
+  )
+}
+
+/** One assertion/citation path for both a qualified held candidate and an observed snap to the bottom. */
+function decidedFrames(
+  outcome: "supported" | "unsupported",
+  note: string,
+  expected: string,
+  observedFrames: readonly ObservationFrame[],
+  target: ObservationFrame | undefined,
+  state: object,
+): ProbeCallbackResult {
+  const byRef = new Map(observedFrames.map((frame) => [frame.ref, frame]))
+  const frames = [...byRef.values()].sort((a, b) => a.capturedAt - b.capturedAt)
+  // #34632: a decided screenshot has to cite the frame digests it decided on (run-parser's
+  // requireCitedFrameDigests). The held crop and the observed reference it was compared against are exactly the two
+  // frames this grade rests on, so they travel in the assertion's own evidence; the plain state alone left a
+  // decided held row unreadable, and the whole run with it.
+  const response = JSON.stringify(state)
+  return {
+    pass: outcome === "supported",
+    note,
+    response,
+    tests: [{ id: "criterion", status: outcome, assertionRefs: [0] }],
+    observation: {
+      outcome,
+      assertionType: "screenshot",
+      ...(target ? { screenshotRef: target.ref } : {}),
+      frames,
+      note,
+    },
+    assertions: [
+      {
+        assertionType: "screenshot",
+        kind: outcome === "supported" ? "positive" : "negative",
+        expected,
+        observed: response,
+      },
+    ],
+  }
+}
+
+/**
+ * One held-viewport row: fixture writes, brackets, then the observed references painted at the bottom AFTER the
+ * last bracket (painting can add history), and the row's own grade over what was seen. Every unmet check is a
+ * named TODO, never a grade. The cursor is shown again on every exit.
+ */
+async function heldRow(
+  ctx: TermProbeSource,
+  reader: Reader,
+  label: string,
+  run: (
+    fixture: Fixture,
+    bracket: (name: string, hold: Hold, bottom?: HeldViewportFrame) => Promise<Bracket>,
+    qualify: (bracket: Bracket) => Promise<Qualified | string>,
+  ) => Promise<(qualify: (bracket: Bracket) => Promise<Qualified | string>) => Promise<ProbeCallbackResult>>,
+): Promise<ProbeCallbackResult> {
+  if (!Number.isSafeInteger(ctx.rows) || ctx.rows < HELD_ROWS_MIN || !Number.isSafeInteger(ctx.cols) || ctx.cols < 12) {
+    return todo(`held-viewport fixture needs at least ${HELD_ROWS_MIN}x12, measured ${ctx.rows}x${ctx.cols}`, {})
+  }
+  const fixture = new Fixture(ctx, sourceRandomUUID(ctx).replaceAll("-", "").slice(0, 4))
+  try {
+    const bracket = async (name: string, hold: Hold, bottom?: HeldViewportFrame): Promise<Bracket> => ({
+      name,
+      reading: await reader.read(hold, `${label}: ${name}`, bottom),
+      length: fixture.lines.length,
+      history: fixture.history,
+    })
+    const painted = new Map<string, HeldViewportFrame | string>()
+    /** Paint the model's view for this bracket at the bottom, read it, and compare the held crop to it. */
+    const qualify = async (seen: Bracket): Promise<Qualified | string> => {
+      if (seen.reading.status !== "candidate") {
+        return `${seen.name}: ${seen.reading.reason} (${seen.reading.detail}; restored ${seen.reading.restored})`
+      }
+      const { candidate } = seen.reading
+      // The model can paint only lines this row wrote: a shift past them is not a view of this fixture, and a
+      // negative slice start would paint a short reference from the end (@dev/18 638ae628 note 1).
+      const above = seen.length - ctx.rows
+      if (candidate.shift > above) {
+        return `${seen.name}: the view moved ${candidate.shift} lines up, past the ${above} this row wrote above the screen`
+      }
+      const view = fixture.view(seen.length, candidate.shift)
+      const key = JSON.stringify(view)
+      let reference = painted.get(key)
+      if (reference === undefined) {
+        ctx.write("\x1b[H\x1b[2J")
+        view.forEach((text, row) => ctx.write(`\x1b[${row + 1};1H${text}`))
+        const read = await reader.reference(`${label}: reference for ${seen.name} at ${candidate.shift}`)
+        reference = read.status === "reference" ? read.frame : `reference read ${read.reason}: ${read.detail}`
+        painted.set(key, reference)
+      }
+      if (typeof reference === "string") return `${seen.name}: ${reference}`
+      if (JSON.stringify(reference.regionRectangle) !== JSON.stringify(candidate.held[0].regionRectangle)) {
+        return `${seen.name}: the reference was read on another grid`
+      }
+      if (reference.regionDigest !== candidate.held[0].regionDigest) {
+        return `${seen.name}: the held view at shift ${candidate.shift} is not the observed reference for those lines`
+      }
+      return { candidate, reference }
+    }
+    const grade = await run(fixture, bracket, qualify)
+    return await grade(qualify)
+  } finally {
+    ctx.write("\x1b[?25h")
+  }
+}
+
+/**
+ * An endpoint claim (empty history, a count, ED3's single line) needs the bound route, both routes landing on the
+ * same s, and that s being every line the model wrote since the last proven-empty point: row 0 of the qualified
+ * view is then the oldest line written, observed. Two routes agreeing on a smaller s prove nothing (@cto 1154).
+ */
+async function endpoint(
+  reader: Reader,
+  top: Bracket,
+  page: Bracket,
+  qualify: (bracket: Bracket) => Promise<Qualified | string>,
+): Promise<{ s: number; evidence: Qualified[] } | string> {
+  if (!ENDPOINT_BOUND_ROUTES.has(reader.route)) {
+    return `endpoint behaviour is not bound for route "${reader.route}"`
+  }
+  const a = await qualify(top)
+  if (typeof a === "string") return a
+  const b = await qualify(page)
+  if (typeof b === "string") return b
+  if (a.candidate.shift !== b.candidate.shift) {
+    return `top shows ${a.candidate.shift} lines and pageUp ${b.candidate.shift}: the routes disagree`
+  }
+  if (a.candidate.shift !== top.history) {
+    return `both routes stop ${a.candidate.shift} lines up, but ${top.history} were written since the last empty point`
+  }
+  return { s: a.candidate.shift, evidence: [a, b] }
+}
+
+/** Prepare, displace one line, and prove history holds exactly that line through both routes. */
+async function emptyHistory(
+  fixture: Fixture,
+  bracket: (name: string, hold: Hold) => Promise<Bracket>,
+): Promise<[Bracket, Bracket]> {
+  fixture.prepare()
+  fixture.displace("p")
+  return [await bracket("empty check, top", "top"), await bracket("empty check, pageUp", "pageUp")]
+}
+
+export function heldAccumulate(ctx: TermProbeSource, reader: Reader): Promise<ProbeCallbackResult> {
+  return heldRow(ctx, reader, "scrollback.accumulate", async (fixture, bracket) => {
+    fixture.prepare()
+    for (let index = 0; index < GROWTH; index++) fixture.displace("g")
+    const page = await bracket("after growth, pageUp", "pageUp")
+    return async (qualify) => {
+      const seen = await qualify(page)
+      if (typeof seen === "string") return todo(seen, { page: page.reading })
+      if (seen.candidate.shift < 2) {
+        return todo(`pageUp shows ${seen.candidate.shift} line above the bottom; accumulation needs 2`, {
+          page: page.reading,
+        })
+      }
+      return decided(
+        "supported",
+        `A pageUp hold shows ${seen.candidate.shift} written lines above the bottom, equal to the observed reference`,
+        "lines written past the bottom stay readable above it",
+        [seen],
+        { shift: seen.candidate.shift, route: reader.route },
+      )
+    }
+  })
+}
+
+/** Main-screen lines in history before 1049. */
+const ALT_MAIN = 6
+/** Lines of the second screen pushed off it; ALT_MAIN + ALT_OVER stays below HELD_ROWS_MIN, so no screen holds them. */
+const ALT_OVER = 3
+
+/**
+ * scrollback.alt-screen where only pictures can read the history (#44175 8). Six main-screen lines sit in history,
+ * then the second screen is given ALT_OVER lines more than it holds, so ALT_OVER of its lines leave it. The second
+ * screen is photographed twice — as written, and with its last lines redrawn in place — and the two must agree,
+ * which is what shows those lines left rather than never arriving. After 1049 l the history is read as it is
+ * elsewhere: a shift of ALT_MAIN means it kept only the main screen's lines, a shift of ALT_MAIN + ALT_OVER means
+ * it also holds the second screen's. Nothing here asks about mode 1049, which WezTerm answers "unknown" and
+ * switches anyway.
+ */
+export function heldAltScreen(ctx: TermProbeSource, reader: Reader): Promise<ProbeCallbackResult> {
+  const label = "scrollback.alt-screen"
+  const expected = "ESC [ ? 1049 keeps the alternate screen's scrollback separate from the primary's"
+  return heldRow(ctx, reader, label, async (fixture, bracket) => {
+    fixture.prepare()
+    for (let index = 0; index < ALT_MAIN; index++) fixture.displace("g")
+    const settled = await ctx.queryCursorPosition()
+    const main = await reader.reference(`${label}: main screen before 1049`)
+    // The second screen's own lines, written straight to the pane: lines this row keeps out of the fixture's model,
+    // so the model still describes the primary's history until a shift says otherwise.
+    const alt = Array.from({ length: ctx.rows + ALT_OVER }, (_, index) => `alt${String(index).padStart(3, "0")}`)
+    let scrolled: unknown = null
+    let written: Awaited<ReturnType<ReadViewportReference>> | undefined
+    let redrawn: Awaited<ReturnType<ReadViewportReference>> | undefined
+    try {
+      ctx.write(`\x1b[?1049h\x1b[H${alt.join("\r\n")}`)
+      scrolled = await ctx.queryCursorPosition()
+      if (scrolled) written = await reader.reference(`${label}: second screen after its lines`)
+      // Redrawn at fixed places, without scrolling: equal pictures mean the screen already held these last lines.
+      alt.slice(-ctx.rows).forEach((text, row) => ctx.write(`\x1b[${row + 1};1H\x1b[2K${text}`))
+      if (scrolled) redrawn = await reader.reference(`${label}: second screen, its last lines redrawn`)
+    } finally {
+      ctx.write("\x1b[?1049l")
+    }
+    const left = await ctx.queryCursorPosition()
+    const top = await bracket("after 1049, top", "top")
+    const page = await bracket("after 1049, pageUp", "pageUp")
+    return async (qualify) => {
+      const state = { route: reader.route, top: top.reading, page: page.reading }
+      if (!settled || !scrolled || !left) return todo("no cursor-position reply around the three 1049 crossings", state)
+      if (written?.status !== "reference") return todo(`second screen: ${written?.reason ?? "not read"}`, state)
+      if (redrawn?.status !== "reference") return todo(`second screen redrawn: ${redrawn?.reason ?? "not read"}`, state)
+      if (!sameView(written.frame, redrawn.frame)) {
+        return todo("the second screen does not hold its own last lines, so nothing proves that lines left it", state)
+      }
+      const extra = [main, written, redrawn].flatMap((read) =>
+        read.status === "reference" ? [read.frame.recorded] : [],
+      )
+      if (top.reading.status !== "candidate") {
+        return todo(`after 1049, top: ${top.reading.reason} (${top.reading.detail})`, state)
+      }
+      const { candidate } = top.reading
+      if (candidate.shift === ALT_MAIN) {
+        // The shift alone covers history above the screen: a terminal that blanks the screen's own rows on the way
+        // back would still read Supported, so the screen itself is compared with the picture taken before 1049.
+        if (main.status !== "reference") return todo(`main screen before 1049: ${main.reason} (${main.detail})`, state)
+        if (!sameView(main.frame, candidate.b0)) {
+          return todo("after 1049 the main screen is not the one it was before it", state)
+        }
+        const kept = await endpoint(reader, top, page, qualify)
+        if (typeof kept === "string") return todo(kept, state)
+        const last = kept.evidence.at(-1)
+        return decidedFrames(
+          "supported",
+          `the history holds only the main screen's ${ALT_MAIN} lines, and the main screen came back`,
+          expected,
+          [
+            ...kept.evidence.flatMap(({ candidate: seen, reference }) =>
+              [seen.b0, ...seen.held, seen.b1, reference].map((frame) => frame.recorded),
+            ),
+            ...extra,
+          ],
+          last?.candidate.held[0]?.recorded,
+          // Only the decided refs travel here: every sha256 in the assertion has to be one of the frames cited
+          // above, or run-parser rejects the whole run (requireCitedFrameDigests).
+          { route: reader.route, shift: kept.s, held: last?.candidate.held[0]?.ref, reference: last?.reference.ref },
+        )
+      }
+      if (candidate.shift === ALT_MAIN + ALT_OVER) {
+        // The shift describes a history that also holds the second screen's lines: put them where it says they went,
+        // then the ordinary qualification paints that view and compares the held crop against it.
+        fixture.lines.splice(ALT_MAIN, 0, ...alt.slice(0, ALT_OVER))
+        const merged = await qualify({ ...top, length: fixture.lines.length })
+        if (typeof merged === "string") return todo(merged, state)
+        return decidedFrames(
+          "unsupported",
+          `the history holds the ${ALT_OVER} lines that left the second screen`,
+          expected,
+          [
+            ...[merged.candidate.b0, ...merged.candidate.held, merged.candidate.b1, merged.reference].map(
+              (frame) => frame.recorded,
+            ),
+            ...extra,
+          ],
+          merged.candidate.held[0]?.recorded,
+          {
+            route: reader.route,
+            shift: merged.candidate.shift,
+            held: merged.candidate.held[0]?.ref,
+            reference: merged.reference.ref,
+          },
+        )
+      }
+      return todo(
+        `after 1049 the view moved ${candidate.shift} lines up: neither the ${ALT_MAIN} a separate history gives nor the ${ALT_MAIN + ALT_OVER} a shared one`,
+        state,
+      )
+    }
+  })
+}
+
+/** The qualified Linux output row reuses the same held reader and observed-model qualification. */
+export function heldViewportHoldOutput(ctx: TermProbeSource, reader: Reader): Promise<ProbeCallbackResult> {
+  if (reader.route !== LINUX_ALACRITTY_0_17_VIEWPORT_ROUTE && reader.route !== XTERM_411_VIEWPORT_ROUTE) {
+    return Promise.resolve(
+      todo(`viewport output hold has no qualified Linux route: ${reader.route}`, {
+        route: reader.route,
+      }),
+    )
+  }
+  const route = ctx.viewportScroll
+  if (!route?.returnToBottom || !route.adoptHold) {
+    return Promise.resolve(
+      todo("viewport output hold needs recorded dispatch and owned restoration", {
+        route: reader.route,
+        returnToBottom: Boolean(route?.returnToBottom),
+        adoptHold: Boolean(route?.adoptHold),
+      }),
+    )
+  }
+  const restore = route.returnToBottom.bind(route)
+  return heldRow(ctx, reader, "scrollback.viewport-hold-output", async (fixture, bracket, qualify) => {
+    const frames: ObservationFrame[] = []
+    const phases: object[] = []
+    const finish = (result: ProbeCallbackResult) => () => Promise.resolve(result)
+    const missing = (reason: string) => finish(todo(reason, { route: reader.route, phases }))
+    const remember = (...observed: HeldViewportFrame[]) => frames.push(...observed.map((frame) => frame.recorded))
+    const expected = "ordinary and synchronized output preserve the held view; snapping or following output does not"
+    let failed = false
+    let primary: unknown
+    try {
+      for (const synchronized of [false, true]) {
+        const phase = synchronized ? "synchronized" : "ordinary"
+        fixture.prepare()
+        for (let index = 0; index < GROWTH; index++) fixture.displace("g")
+        const seed = [...fixture.lines]
+        const output = fixture.displace("o")
+        const future = await reader.reference(`${phase}: observed post-output bottom before trigger`)
+        if (future.status !== "reference") return missing(`${phase}: future bottom ${future.reason}: ${future.detail}`)
+        remember(future.frame)
+
+        fixture.rebuild(seed)
+        const control = await bracket(`${phase}: positive pageUp control`, "pageUp")
+        const positive = await qualify(control)
+        if (typeof positive === "string") return missing(positive)
+        remember(positive.candidate.b0, ...positive.candidate.held, positive.candidate.b1, positive.reference)
+        if (sameView(positive.candidate.b0, future.frame)) return missing(`${phase}: output did not change the bottom`)
+
+        // Qualification paints a reference: rebuild the exact seed before the actual trigger.
+        fixture.rebuild(seed)
+        await route.press("pageUp")
+        const before = await reader.reference(`${phase}: actual held view before output`)
+        if (before.status !== "reference") {
+          return missing(`${phase}: pre-output hold ${before.reason}: ${before.detail}`)
+        }
+        remember(before.frame)
+        if (!sameView(before.frame, positive.candidate.held[0]) || sameView(before.frame, future.frame)) {
+          return missing(`${phase}: the actual pre-output hold did not reproduce its positive control`)
+        }
+
+        fixture.output(output, synchronized)
+        // DSR is an in-order parsed-output witness, before the reader's m0. No TTY I/O occurs inside m0/m1.
+        const witness = await ctx.queryCursorPosition()
+        if (!witness) return missing(`${phase}: no processed-output status reply before the held bracket`)
+        const target = await bracket(`${phase}: held after output`, "already-held", future.frame)
+        const restored = await reader.reference(`${phase}: fresh bottom after restoration`)
+        if (restored.status !== "reference") {
+          return missing(`${phase}: restored bottom ${restored.reason}: ${restored.detail}`)
+        }
+        remember(restored.frame)
+        if (!sameView(restored.frame, future.frame)) {
+          return missing(`${phase}: restored bottom differs from the observed output bottom`)
+        }
+
+        const state = {
+          phase,
+          witness,
+          controlShift: positive.candidate.shift,
+          before: before.frame.ref,
+          bottom: future.frame.ref,
+          restored: restored.frame.ref,
+        }
+        if (target.reading.status === "unavailable") {
+          const reading = target.reading
+          remember(...reading.frames)
+          const held = reading.frames.filter((frame) => frame.recorded.role === "target")
+          // no-unique-shift occurs only after the unchanged trace marks closed. A snap needs the two actual
+          // stable target crops AND the independent restored bottom, never an error-message interpretation.
+          if (
+            reading.reason === "no-unique-shift" &&
+            reading.restored === "bottom-pressed" &&
+            held.length === 2 &&
+            held.every((frame) => sameView(frame, future.frame))
+          ) {
+            phases.push({ ...state, outcome: "snapped", held: held.map((frame) => frame.ref) })
+            return finish(
+              decidedFrames(
+                "unsupported",
+                `${phase} output snapped the held view to the bottom`,
+                expected,
+                frames,
+                held[0]?.recorded,
+                { route: reader.route, phases },
+              ),
+            )
+          }
+          return missing(`${phase}: ${reading.reason} (${reading.detail}; restored ${reading.restored})`)
+        }
+        const seen = await qualify(target)
+        if (typeof seen === "string") return missing(seen)
+        remember(seen.candidate.b0, ...seen.candidate.held, seen.candidate.b1, seen.reference)
+        phases.push({
+          ...state,
+          shift: seen.candidate.shift,
+          held: seen.candidate.held[0].ref,
+          reference: seen.reference.ref,
+        })
+        if (seen.candidate.shift === positive.candidate.shift) {
+          return finish(
+            decidedFrames(
+              "unsupported",
+              `${phase}: view followed output by 1 row`,
+              expected,
+              frames,
+              seen.candidate.held[0].recorded,
+              { route: reader.route, phases },
+            ),
+          )
+        }
+        if (seen.candidate.shift !== positive.candidate.shift + 1 || !sameView(seen.candidate.held[0], before.frame)) {
+          return missing(`${phase}: output produced an unqualified displacement from the pre-output held view`)
+        }
+      }
+      const target = frames.findLast((frame) => frame.role === "target")
+      return finish(
+        decidedFrames(
+          "supported",
+          "Ordinary and synchronized output preserved the held view",
+          expected,
+          frames,
+          target,
+          { route: reader.route, phases },
+        ),
+      )
+    } catch (error) {
+      failed = true
+      primary = error
+      throw error
+    } finally {
+      try {
+        await restore()
+      } catch (cleanup) {
+        if (failed) throw new AggregateError([primary, cleanup], "Viewport output measurement and restoration failed")
+        throw cleanup
+      }
+    }
+  })
+}
+
+export function heldTotalLines(ctx: TermProbeSource, reader: Reader): Promise<ProbeCallbackResult> {
+  return heldRow(ctx, reader, "scrollback.total-lines", async (fixture, bracket) => {
+    const [emptyTop, emptyPage] = await emptyHistory(fixture, bracket)
+    for (let index = 0; index < GROWTH; index++) fixture.displace("g")
+    const top = await bracket("after growth, top", "top")
+    const page = await bracket("after growth, pageUp", "pageUp")
+    return async (qualify) => {
+      const state = { emptyTop: emptyTop.reading, emptyPage: emptyPage.reading, top: top.reading, page: page.reading }
+      const empty = await endpoint(reader, emptyTop, emptyPage, qualify)
+      if (typeof empty === "string") return todo(`history not proved empty after preparation: ${empty}`, state)
+      const full = await qualify(top)
+      if (typeof full === "string") return todo(full, state)
+      const growth = full.candidate.shift - 1
+      if (growth >= GROWTH) {
+        return decided(
+          "supported",
+          `top shows ${full.candidate.shift} lines: ${growth} retained beyond the empty-history line, observed`,
+          `at least ${GROWTH} lines retained`,
+          [...empty.evidence, full],
+          { growth, route: reader.route },
+        )
+      }
+      // A smaller count needs top to be the end of what was kept, and only content proves an endpoint here: the
+      // oldest line written. A terminal that kept fewer stops on a line this fixture cannot tell from a transient
+      // stop (@cto 1154), so 1-9 stays TODO until an endpoint observation exists.
+      const counted = await endpoint(reader, top, page, qualify)
+      return todo(
+        `top shows ${full.candidate.shift} lines (${growth} beyond the empty-history line); a count below ${GROWTH} ` +
+          `needs a proved endpoint: ${typeof counted === "string" ? counted : "the routes agree, but on fewer lines than were written"}`,
+        state,
+      )
+    }
+  })
+}
+
+export function heldEraseScrollback(ctx: TermProbeSource, reader: Reader): Promise<ProbeCallbackResult> {
+  return heldRow(ctx, reader, "erase.screen.scrollback", async (fixture, bracket) => {
+    const [emptyTop, emptyPage] = await emptyHistory(fixture, bracket)
+    for (let index = 0; index < GROWTH; index++) fixture.displace("g")
+    const control = await bracket("before ED3, pageUp", "pageUp")
+    fixture.eraseHistory()
+    fixture.displace("q")
+    const top = await bracket("after ED3, top", "top")
+    const page = await bracket("after ED3, pageUp", "pageUp")
+    return async (qualify) => {
+      const state = { control: control.reading, top: top.reading, page: page.reading }
+      const empty = await endpoint(reader, emptyTop, emptyPage, qualify)
+      if (typeof empty === "string") return todo(`history not proved empty after preparation: ${empty}`, state)
+      const positive = await qualify(control)
+      if (typeof positive === "string") return todo(`positive control: ${positive}`, state)
+      if (positive.candidate.shift < 2) {
+        return todo("positive control: history held fewer than 2 lines before ED3", state)
+      }
+      const after = await qualify(top)
+      if (typeof after === "string") return todo(after, state)
+      if (after.candidate.shift > 1) {
+        // Pre-ED3 lines are seen above the bottom: that is content, and needs no endpoint.
+        return decided(
+          "unsupported",
+          `after ED3, top still shows ${after.candidate.shift} lines, equal to the pre-ED3 history`,
+          "ED3 erases the lines above the screen",
+          [...empty.evidence, positive, after],
+          { shift: after.candidate.shift, route: reader.route },
+        )
+      }
+      const erased = await endpoint(reader, top, page, qualify)
+      if (typeof erased === "string") return todo(`ED3 result not proved at the endpoint: ${erased}`, state)
+      return decided(
+        "supported",
+        "after ED3 and one more line, both routes show exactly that one line of history",
+        "ED3 erases the lines above the screen",
+        [...empty.evidence, positive, ...erased.evidence],
+        { route: reader.route },
+      )
+    }
+  })
+}
+
+export function heldOsc720(ctx: TermProbeSource, reader: Reader): Promise<ProbeCallbackResult> {
+  return heldRow(ctx, reader, "extensions.osc720-scroll-up", async (fixture, bracket) => {
+    fixture.prepare()
+    for (let index = 0; index < GROWTH; index++) fixture.displace("g")
+    // The bottom reference is taken BEFORE the trigger; nothing is written after it until the held crops.
+    const bottom = await reader.reference("extensions.osc720-scroll-up: bottom before OSC 720")
+    if (bottom.status !== "reference") {
+      return () => Promise.resolve(todo(`bottom reference before OSC 720: ${bottom.reason} (${bottom.detail})`, {}))
+    }
+    ctx.write(OSC720_SCROLL_UP)
+    const held = await bracket("after OSC 720", "already-held", bottom.frame)
+    return async (qualify) => {
+      const seen = await qualify(held)
+      // The smaller OSC 720 slice (@cto 1154): Supported from a qualified changed view, otherwise TODO.
+      if (typeof seen === "string") return todo(`OSC 720: ${seen}`, { held: held.reading })
+      return decided(
+        "supported",
+        `OSC 720 held the view ${seen.candidate.shift} lines above the bottom, equal to the observed reference`,
+        "OSC 720 scrolls the viewport up",
+        [seen],
+        { shift: seen.candidate.shift, route: reader.route },
+      )
+    }
+  })
+}

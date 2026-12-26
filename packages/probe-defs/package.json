@@ -1,0 +1,39 @@
+{
+  "name": "@terminfo/probe-defs",
+  "version": "0.0.0",
+  "private": true,
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./grapheme-mode-qualifier": "./src/grapheme-mode-qualifier.ts",
+    "./testing/fake-probe-result": "./src/testing/fake-probe-result.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.mts",
+        "import": "./dist/index.mjs"
+      }
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsdown"
+  },
+  "dependencies": {
+    "@termless/core": "0.15.2"
+  },
+  "devDependencies": {
+    "tsdown": "0.23.10",
+    "typescript": "6.0.3"
+  },
+  "tsdown": {
+    "clean": true,
+    "dts": true,
+    "entry": "src/index.ts",
+    "format": "esm"
+  }
+}

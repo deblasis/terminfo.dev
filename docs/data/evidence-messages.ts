@@ -1,0 +1,1930 @@
+/**
+ * The one place a public card words its evidence (#37341; @cto b8e68da0, 0e2bbcf6, @cpo/term b5346b67).
+ *
+ * A run's stored record goes in; one or two plain sentences come out, built from the record's own values at
+ * trace build time (run-trace.ts `currentTrace`). The evidence kinds are a closed set with one template each.
+ * An unknown kind, or a field a template needs that the record does not hold, throws and names the probe id
+ * and the kind: there is no fallback text and no placeholder.
+ *
+ * What a sentence may show is positive and per feature (`REPLY_SHAPES`, `APP_STATE_READS`, `OBSERVED_SHAPES`,
+ * `ENVIRONMENT_READS`). A value is shown only when the probe wrote it (its nonce or its own test text) or when it
+ * matches a shape declared for its feature. Any other value is described in words, with its size, and never
+ * shown. A value whose feature declares no shape at all fails the build.
+ */
+import { createHash } from "node:crypto"
+import type { ProbeStatus, ReplyFailureEvidence, ReplyFailureMatchState } from "../../packages/probe-defs/src/types.ts"
+import { ENVIRONMENT_READS, describeOsc7501DetectionReply, formatControlBytes } from "./evidence-reader.ts"
+
+/** The closed set of evidence kinds. Each has exactly one template in `TEMPLATES`. */
+export const EVIDENCE_KINDS = [
+  "byte-reply",
+  "no-reply",
+  "environment",
+  "screen",
+  "text-readback",
+  "app-state",
+  "notification",
+  "untestable",
+  "library-state",
+  "reply-failure",
+] as const
+export type EvidenceKind = (typeof EVIDENCE_KINDS)[number]
+
+/** A value on a card: shown as written, or described by its size because no declared shape admits it. */
+export type CardValue = { shown: string } | { withheld: { bytes: number; ours: false } } | { absent: true }
+
+export interface Region {
+  top: number
+  left: number
+  bottom: number
+  right: number
+}
+
+/** A query wait the terminal did not answer. Older runs kept no time limit for a timed-out read. */
+export type Wait = { kind: "fence"; graceMs: number } | { kind: "limit"; ms?: number }
+
+export type ScreenDetail =
+  | { kind: "blink"; samples: number; spanMs: number }
+  | { kind: "smooth-scroll"; settledRow: number; firstElapsedMs: number; throttledMs: number }
+  | { kind: "ligatures" }
+  | { kind: "scroll-up"; stayedAtBottom: boolean }
+  | { kind: "animation"; elapsedMs: number; refused: boolean; samplesEqual: boolean }
+  | { kind: "reflow"; fromCols: number; toCols: number; shrink: string; grow: string }
+  | { kind: "viewport-hold" }
+  | { kind: "pointer"; unchanged: boolean }
+  | { kind: "placeholder"; stayedBlank: boolean; refused: boolean }
+  | {
+      kind: "bold-colour"
+      /** What the bold sample showed after the set, beside plain text and a made-up command. */
+      saw: "kept-set" | "kept-default" | "spread"
+      /** False when the reset afterwards did not return the bold sample to its default frame. */
+      resetRestored: boolean
+    }
+
+export type ScreenOutcome =
+  | "unchanged"
+  | "expected"
+  | "plain"
+  | "ignored"
+  | "walked"
+  | "single-underline"
+  | "plain-underline"
+  | "changed"
+  | "held"
+  | "unrecorded"
+
+export type EvidenceFacts =
+  | { kind: "byte-reply"; queries: number; replies: CardValue[]; silent: Wait[] }
+  | { kind: "no-reply"; queries: number; waits: Wait[]; readOnly: boolean }
+  | {
+      kind: "environment"
+      variable: string
+      launcher: "terminal" | "multiplexer"
+      fresh: boolean
+      value: CardValue
+    }
+  | {
+      kind: "screen" | "text-readback"
+      region?: Region
+      outcome: ScreenOutcome
+      /** Structured measurement detail when the screen comparison is not a single seed/after/expected triple. */
+      detail?: ScreenDetail
+      /** Where a text read came from: the app's own text snapshot (macOS) or the console host's buffer (Windows). */
+      reader?: "app snapshot" | "console host"
+    }
+  | { kind: "app-state"; read: "readings"; surface: string; readings: Array<{ label: string; value: CardValue }> }
+  | { kind: "app-state"; read: "sequence"; surface: string; set: number; matched: number; after: CardValue }
+  | { kind: "app-state"; read: "counts"; surface: string; counts: Array<{ label: string; lines: number }> }
+  | { kind: "app-state"; read: "mux-progress"; steps: Array<{ label: string; state: number; value: number | null }> }
+  | { kind: "app-state"; read: "links"; linked: number; carried: number; beside: number; leaked: number }
+  | { kind: "app-state"; read: "outer-log"; command: string; control: string; sent: boolean; controlArrived: boolean }
+  | {
+      kind: "app-state"
+      read: "outer-reverse"
+      route: "held" | "redrawn" | "both" | "late" | "drawn-only" | "none"
+      restored: boolean
+      reversed: boolean
+    }
+  | { kind: "app-state"; read: "state"; target: "unchanged" | "expected" | "other"; control: "worked" | "failed" }
+  | { kind: "app-state"; read: "report"; code: string; listed: boolean; controlListed: boolean }
+  | { kind: "app-state"; read: "cursor"; command: string; control: string; reports: number; unchanged: number }
+  | { kind: "notification"; text: CardValue; delivered: boolean; deadlineMs: number }
+  | { kind: "untestable"; sent: number; answered: number; reasonCode?: string }
+  | { kind: "library-state"; state: CardValue | { block: true } }
+  | {
+      kind: "reply-failure"
+      producer: "TTY" | "headless"
+      attempts: Array<{
+        sent: CardValue
+        received: CardValue
+        timeoutMs: number | null
+        matchState: ReplyFailureMatchState
+      }>
+    }
+
+/** One stored query as the run kept it (read windows are never read here). */
+export interface StoredQuery {
+  sequence: string
+  reason?: string
+  match?: string[] | null
+  timeoutMs?: number
+  sentinel?: { graceMs?: number } | null
+}
+
+/** One result's stored record: everything a template may read, nothing it may print without a shape. */
+export interface StoredEvidence {
+  runId: string
+  featureId: string
+  subjectKind: string
+  /** The subject's operating system, as the run recorded it. */
+  os: string | null
+  status: ProbeStatus
+  assertionType?: string
+  reasonCode?: string
+  /** The kinds of the frames the result cites (`pixels`, `text-cells`). */
+  frameKinds: readonly string[]
+  /** The stored exchange: what the probe wrote and asked. */
+  writes: readonly string[]
+  queries: readonly StoredQuery[]
+  /** Other stored keys of the exchange (captures, clipboard, titleReads). */
+  exchangeExtra: Readonly<Record<string, unknown>>
+  /** The parsed `<feature>.callbackResponse`, when the run stored one. */
+  callback?: unknown
+  /** A headless library's parser state, read windows removed. */
+  parserState?: unknown
+  assertions: ReadonlyArray<{ kind: string; expected: string; observed: string }>
+  /** Structured reply-failure fields attached to a marked test (#37342). */
+  replyFailure?: ReplyFailureEvidence
+}
+
+function fail(stored: Pick<StoredEvidence, "featureId" | "runId">, kind: string, what: string): never {
+  throw new Error(`evidence for ${stored.featureId} (kind ${kind}) in run ${stored.runId}: ${what}`)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function at(value: unknown, path: string): unknown {
+  let node = value
+  for (const key of path.split(".")) {
+    if (!isRecord(node)) return undefined
+    node = node[key]
+  }
+  return node
+}
+
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
+const bytes = (text: string) => new TextEncoder().encode(text).length
+const withheld = (text: string): CardValue => ({ withheld: { bytes: bytes(text), ours: false } })
+
+// ---------------------------------------------------------------------------------------------------------
+// What a card may show (@cto 0e2bbcf6): positive, per feature.
+// ---------------------------------------------------------------------------------------------------------
+
+/**
+ * Closed control-reply grammar: CSI reports, SS3 keys, DECRQSS/DECCKSR status strings, OSC colour, pointer-shape
+ * and number reports, iTerm2 cell-size and capability reports, X10 mouse reports, and at most two typed characters (a key the probe pressed). Titles,
+ * paths, clipboard text, unit IDs and free text do not fit.
+ */
+const CONTROL_TOKEN = new RegExp(
+  [
+    // X10 mouse first: its three coordinate bytes follow a final byte a CSI report would end on.
+    /\x1b\[M[\s\S]{3}/.source,
+    /\x1b\[[<=>?]?[0-9;:]*[ -/]*[@-~]/.source,
+    /\x1bO[@-~]/.source,
+    /\x1bP[0-9]{0,3}(?:\$r(?:[0-9;:]*[ -/]*[@-~]){0,3}|!~[0-9A-Fa-f]*)\x1b\\/.source,
+    /\x1b\][0-9]+(?:;[0-9]+)?;(?:[a-z_]+=)?(?:rgb:[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}|#[0-9a-fA-F]{3,12})(?:\x07|\x1b\\)/
+      .source,
+    /\x1b\][0-9]+(?:;[0-9.]+)*(?:\x07|\x1b\\)/.source,
+    /\x1b\]22;[a-z_-]{1,24}(?:\x07|\x1b\\)/.source,
+    /\x1b\]1337;(?:ReportCellSize=[0-9.;]{1,32}|Capabilities=[A-Za-z0-9]{1,64})(?:\x07|\x1b\\)/.source,
+  ].join("|"),
+  "y",
+)
+const TYPED = /[\x01-\x1a\x7f -~]/y
+
+function isControlReply(text: string): boolean {
+  if (text === "") return false
+  let index = 0
+  let typed = 0
+  while (index < text.length) {
+    CONTROL_TOKEN.lastIndex = index
+    const token = CONTROL_TOKEN.exec(text)
+    if (token) {
+      index += token[0].length
+      continue
+    }
+    TYPED.lastIndex = index
+    if (!TYPED.exec(text) || (typed += 1) > 2) return false
+    index += 1
+  }
+  return true
+}
+
+const hexText = (hex: string) =>
+  hex.length % 2 === 0 && /^[0-9A-Fa-f]*$/.test(hex) ? Buffer.from(hex, "hex").toString("latin1") : undefined
+const printable = (text: string, max: number) => text.length <= max && /^[ -~]*$/.test(text)
+
+/** The nonce a clipboard probe wrote, proven equal by the stored clipboard-write digest or length. */
+function isOurClipboardNonce(text: string, stored: StoredEvidence, pattern: RegExp): boolean {
+  if (!pattern.test(text)) return false
+  const events = stored.exchangeExtra.clipboard
+  if (!Array.isArray(events)) return false
+  return events.some(
+    (event) =>
+      isRecord(event) &&
+      event.kind === "clipboard-write" &&
+      (typeof event.sha256 === "string" ? event.sha256 === sha256(text) : event.length === bytes(text)),
+  )
+}
+
+const wroteIt = (text: string, stored: StoredEvidence) =>
+  text !== "" && [...stored.writes, ...stored.queries.map((query) => query.sequence)].some((w) => w.includes(text))
+
+type ShapeCheck = (reply: string, stored: StoredEvidence) => CardValue | undefined
+
+/** Each shape returns the value a card shows, or undefined when the reply does not fit. */
+const SHAPES = {
+  control: (reply) => (isControlReply(reply) ? { shown: formatControlBytes(reply) } : undefined),
+  /** XTVERSION: a name and a version only. */
+  xtversion: (reply) => {
+    const body = /^\x1bP>\|([ -~]{1,64})\x1b\\$/.exec(reply)?.[1]
+    return body && /^[A-Za-z][A-Za-z0-9._+-]*(?: |\()[0-9A-Za-z][0-9A-Za-z._+~-]*\)?$/.test(body)
+      ? { shown: body }
+      : undefined
+  },
+  /** XTGETTCAP: the capability name and its value. */
+  xtgettcap: (reply) => {
+    const found = /^\x1bP([01])\+r([0-9A-Fa-f]+)(?:=([0-9A-Fa-f]*))?\x1b\\$/.exec(reply)
+    const name = found?.[2] === undefined ? undefined : hexText(found[2])
+    const value = found?.[3] === undefined ? "" : hexText(found[3])
+    if (!found || !name || !/^[A-Za-z0-9_]{1,16}$/.test(name) || value === undefined || !printable(value, 64)) {
+      return undefined
+    }
+    if (value.includes("/")) return undefined
+    return { shown: found[1] === "1" ? `${name}=${value}` : `${name} (not known to the terminal)` }
+  },
+  /** XTGETXRES: the resource name and its value, never a path. */
+  xtgetxres: (reply) => {
+    const found = /^\x1bP([01])\+R([0-9A-Fa-f]+)(?:=([0-9A-Fa-f]*))?\x1b\\$/.exec(reply)
+    const name = found?.[2] === undefined ? undefined : hexText(found[2])
+    const value = found?.[3] === undefined ? "" : hexText(found[3])
+    if (!found || !name || !/^[A-Za-z0-9_.*]{1,40}$/.test(name) || value === undefined || !printable(value, 64)) {
+      return undefined
+    }
+    if (value.includes("/")) return undefined
+    return { shown: found[1] === "1" ? `${name}: ${value}` : `${name} (not set)` }
+  },
+  /** OSC 52: only our own nonce comes back on a card. */
+  osc52: (reply, stored) => {
+    const payload = /^\x1b\]52;[cps0-7]*;([A-Za-z0-9+/=]*)(?:\x07|\x1b\\)$/.exec(reply)?.[1]
+    if (payload === undefined) return undefined
+    const text = Buffer.from(payload, "base64").toString("utf8")
+    return isOurClipboardNonce(text, stored, /^terminfo-osc52-[0-9a-f-]{36}$/) ? { shown: text } : undefined
+  },
+  /** Kitty graphics: an OK acknowledgement with numeric ids only; error text is never shown. */
+  "kitty-graphics": (reply) =>
+    /^\x1b_G(?:[a-zA-Z]=[0-9]+,?)*;OK\x1b\\$/.test(reply) ? { shown: formatControlBytes(reply) } : undefined,
+  /** A paste of our own clipboard nonce, bare or inside bracketed-paste markers. */
+  "pasted-nonce": (reply, stored) => {
+    const text = /^(?:\x1b\[200~)?(terminfo-paste-[0-9a-f-]{36})(?:\x1b\[201~)?$/.exec(reply)?.[1]
+    return text && isOurClipboardNonce(text, stored, /^terminfo-paste-[0-9a-f-]{36}$/)
+      ? { shown: formatControlBytes(reply) }
+      : undefined
+  },
+  /** OSC 99 capability report: only the id the probe wrote, and a closed key list on either side of the second semicolon (#44175 1, 2). */
+  "kitty-notify": (reply, stored) => {
+    const found =
+      /^\x1b\]99;i=([0-9a-f-]{1,64}):p=\?(?:;[a-z0-9=,:;?]{0,300}|:[a-z0-9=,:;?]{0,300};)(?:\x07|\x1b\\)$/.exec(reply)
+    return found && wroteIt(`i=${found[1]}`, stored) ? { shown: formatControlBytes(reply) } : undefined
+  },
+  /** OSC 7501 capability report: states and kinds supported, saying "all five states" / "all three kinds" when omitted. */
+  osc7501: (reply) => {
+    const summary = describeOsc7501DetectionReply(reply)
+    return summary ? { shown: `${formatControlBytes(reply)} (${summary})` } : undefined
+  },
+  /** A title or icon reply: shown only when it is text this probe wrote. */
+  "probe-text": (reply, stored) => {
+    const title = /^\x1b\][lL]([ -~]*)\x1b\\$/.exec(reply)?.[1]
+    return title !== undefined && wroteIt(title, stored) ? { shown: formatControlBytes(reply) } : undefined
+  },
+} satisfies Record<string, ShapeCheck>
+export type ReplyShape = keyof typeof SHAPES
+
+const group = (shapes: readonly ReplyShape[], ids: readonly string[]) =>
+  Object.fromEntries(ids.map((id) => [id, shapes])) as Record<string, readonly ReplyShape[]>
+
+/**
+ * The reply shapes each feature may show. The control group is the 2026-10-21 closed-grammar census (226 ids,
+ * @cto review 758fe191) that run-trace.ts held as REPLY_LIST; it is now checked value by value. An empty list
+ * means the feature's replies are always described, never shown. A live reply on a feature with no entry fails
+ * the build.
+ */
+export const REPLY_SHAPES: Readonly<Record<string, readonly ReplyShape[]>> = {
+  ...group(
+    ["control"],
+    [
+      "charsets.dec-line-drawing",
+      "charsets.dec-special",
+      "charsets.g0-g1-switching",
+      "charsets.utf8",
+      "cursor.ansi-restore",
+      "cursor.ansi-save",
+      "cursor.cpl",
+      "cursor.cud-past-bottom",
+      "cursor.cup-boundaries",
+      "cursor.cup-scroll-region",
+      "cursor.cuu-past-top",
+      "cursor.hide",
+      "cursor.horizontal-absolute",
+      "cursor.hpa",
+      "cursor.move.absolute",
+      "cursor.move.back",
+      "cursor.move.down",
+      "cursor.move.forward",
+      "cursor.move.home",
+      "cursor.move.up",
+      "cursor.next-line",
+      "cursor.position-report",
+      "cursor.reverse-wrap",
+      "cursor.save-restore",
+      "cursor.shape",
+      "cursor.vpa",
+      "device.decrpm",
+      "device.decrqss",
+      "device.dsr-996-color-scheme",
+      "device.primary-da",
+      "device.secondary-da",
+      "device.status-report",
+      "device.xtreportcolors",
+      "device.xtwinops-14",
+      "device.xtwinops-16",
+      "device.xtwinops-18",
+      "device.xtwinops-22",
+      "device.xtwinops-23",
+      "editing.deccara",
+      "editing.deccra",
+      "editing.decdc",
+      "editing.decera",
+      "editing.decfra",
+      "editing.decic",
+      "editing.decrara",
+      "editing.decrqcra",
+      "editing.decsace",
+      "editing.decsera",
+      "editing.delete-chars",
+      "editing.delete-lines",
+      "editing.insert-chars",
+      "editing.insert-lines",
+      "editing.repeat-char",
+      "editing.sl",
+      "editing.sr",
+      "erase.character",
+      "erase.ed-scroll-region",
+      "erase.el-with-attrs",
+      "erase.line.all",
+      "erase.line.left",
+      "erase.line.right",
+      "erase.screen.above",
+      "erase.screen.all",
+      "erase.screen.below",
+      "erase.screen.scrollback",
+      "erase.selective",
+      "extensions.kitty-keyboard",
+      "extensions.kitty-keyboard.disambiguate",
+      "extensions.kitty-keyboard.report-all-keys",
+      "extensions.kitty-keyboard.report-alternate",
+      "extensions.kitty-keyboard.report-events",
+      "extensions.kitty-keyboard.report-text",
+      "extensions.osc-633-vscode",
+      "extensions.osc10-fg-color",
+      "extensions.osc11-bg-color",
+      "extensions.osc117-reset-highlight-bg",
+      "extensions.osc119-reset-highlight-fg",
+      "extensions.osc12-cursor-color",
+      "extensions.osc133-a",
+      "extensions.osc133-b",
+      "extensions.osc133-c",
+      "extensions.osc133-d",
+      "extensions.osc133-p",
+      "extensions.osc1337-capabilities",
+      "extensions.osc1337-cellsize",
+      "extensions.osc17-highlight-bg",
+      "extensions.osc176-app-id",
+      "extensions.osc19-highlight-fg",
+      "extensions.osc21-kitty-color",
+      "extensions.osc22-pointer",
+      "extensions.osc30001-color-stack-push",
+      "extensions.osc3008-context",
+      "extensions.osc30101-color-stack-pop",
+      "extensions.osc4-palette",
+      "extensions.osc440-audio",
+      "extensions.osc5-special-color",
+      "extensions.osc555-flash",
+      "extensions.osc633-a",
+      "extensions.osc633-b",
+      "extensions.osc633-c",
+      "extensions.osc633-d",
+      "extensions.osc633-e",
+      "extensions.osc633-p",
+      "extensions.osc66-text-sizing",
+      "extensions.osc702-version",
+      "extensions.osc720-scroll-up",
+      "extensions.osc776-cell-size",
+      "extensions.osc777-notify",
+      "extensions.osc7770-font-size",
+      "extensions.osc7777-font-window-size",
+      "extensions.osc8",
+      "extensions.osc9-progress",
+      "extensions.semantic-prompts",
+      "extensions.sixel",
+      "extensions.sixel-da1",
+      "extensions.sixel-geometry-report",
+      "extensions.truecolor",
+      "input.button-event-mouse",
+      "input.csi-u",
+      "input.kitty-click-events",
+      "input.modify-other-keys",
+      "input.modify-other-keys-3",
+      "input.pixel-mouse",
+      "input.urxvt-mouse",
+      "input.x10-mouse",
+      "input.xtest-click",
+      "input.xtest-key",
+      "input.xtest-wheel",
+      "modes.alt-screen.enter",
+      "modes.alt-screen.exit",
+      "modes.alt-scroll-1007",
+      "modes.altscreen-1047",
+      "modes.altscreen-1048",
+      "modes.altscreen-47",
+      "modes.application-cursor",
+      "modes.application-keypad",
+      "modes.auto-wrap",
+      "modes.color-scheme-reporting",
+      "modes.deccolm",
+      "modes.decsclm",
+      "modes.decsscls",
+      "modes.focus-tracking",
+      "modes.insert-replace",
+      "modes.left-right-margin",
+      "modes.mouse-all",
+      "modes.mouse-sgr",
+      "modes.mouse-tracking",
+      "modes.origin",
+      "modes.reverse-video",
+      "modes.synchronized-output",
+      "modes.utf8-mouse-1005",
+      "modes.xtpopcolors",
+      "modes.xtpopsgr",
+      "modes.xtpushcolors",
+      "modes.xtpushsgr",
+      "modes.xtrestore",
+      "modes.xtsave",
+      "reset.decaln",
+      "reset.ris",
+      "reset.sgr",
+      "reset.soft",
+      "scrollback.accumulate",
+      "scrollback.alt-screen",
+      "scrollback.decstbm",
+      "scrollback.decstbm-reset",
+      "scrollback.reverse-index",
+      "scrollback.scroll-down",
+      "scrollback.scroll-up",
+      "scrollback.set-region",
+      "scrollback.total-lines",
+      "sgr.bg.256",
+      "sgr.bg.bright",
+      "sgr.bg.default",
+      "sgr.bg.standard",
+      "sgr.bg.truecolor",
+      "sgr.blink",
+      "sgr.bold",
+      "sgr.faint",
+      "sgr.fg.256",
+      "sgr.fg.bright",
+      "sgr.fg.default",
+      "sgr.fg.standard",
+      "sgr.fg.truecolor",
+      "sgr.hidden",
+      "sgr.inverse",
+      "sgr.italic",
+      "sgr.overline",
+      "sgr.reset",
+      "sgr.selective-reset.bold",
+      "sgr.selective-reset.inverse",
+      "sgr.selective-reset.italic",
+      "sgr.selective-reset.underline",
+      "sgr.strikethrough",
+      "sgr.underline-color-indexed",
+      "sgr.underline-color-reset",
+      "sgr.underline-color-rgb",
+      "sgr.underline.color",
+      "sgr.underline.curly",
+      "sgr.underline.dashed",
+      "sgr.underline.dotted",
+      "sgr.underline.double",
+      "sgr.underline.single",
+      "text.backspace",
+      "text.basic",
+      "text.cbt",
+      "text.cht",
+      "text.combining",
+      "text.cr",
+      "text.hts",
+      "text.index",
+      "text.newline",
+      "text.next-line",
+      "text.overwrite",
+      "text.reverse-index-scroll",
+      "text.tab",
+      "text.tbc",
+      "text.wide.cjk",
+      "text.wide.emoji",
+      "text.wide.emoji-flags",
+      "text.wide.emoji-vs16",
+      "text.wide.emoji-zwj",
+      "text.wrap",
+      "unicode.east-asian-ambiguous",
+      "unicode.grapheme-cursor",
+      "unicode.tab-stops",
+      "unicode.wrap-boundary",
+      // The cursor-position and device-attribute controls these probes send before or after their target.
+      "extensions.osc52-write",
+      "extensions.osc5522-clipboard",
+      "extensions.osc666-termprop",
+      "extensions.reflow",
+      "scrollback.viewport-hold-output",
+      "extensions.osc104-reset-palette",
+      "extensions.osc110-reset-fg",
+      "extensions.osc111-reset-bg",
+      "extensions.osc112-reset-cursor",
+      "extensions.osc113-reset-pointer-fg",
+      "extensions.osc114-reset-pointer-bg",
+      // #38699, #38743: the silent rows read back the cursor with a position report (CPR).
+      "extensions.osc7577-silent",
+      "extensions.osc88-silent",
+      "extensions.osc7501-silent",
+    ],
+  ),
+  "device.xtversion": ["xtversion"],
+  "device.xtgettcap": ["xtgettcap"],
+  "device.xtgetxres": ["xtgetxres"],
+  "extensions.osc52-read": ["osc52", "control"],
+  "extensions.osc52-clipboard": ["osc52", "control"],
+  ...group(
+    ["kitty-graphics"],
+    [
+      "extensions.kitty-graphics",
+      "extensions.kitty-graphics.animation",
+      "extensions.kitty-graphics.display",
+      "extensions.kitty-graphics.transmit",
+      "extensions.kitty-graphics.unicode-placeholders",
+    ],
+  ),
+  "extensions.clipboard-paste": ["pasted-nonce", "control"],
+  "modes.bracketed-paste": ["pasted-nonce", "control"],
+  "extensions.osc99-kitty-notify": ["kitty-notify"],
+  "extensions.osc7501-query": ["osc7501", "control"],
+  "device.xtwinops-20": ["probe-text"],
+  "extensions.osc0-icon-title": ["probe-text"],
+  "extensions.osc1-icon": ["probe-text"],
+  "device.xtwinops-21": ["probe-text"],
+  // A unit ID and a font name are machine details: always described.
+  "device.tertiary-da": [],
+  "extensions.font-ligatures": [],
+  "extensions.osc701-locale": [],
+}
+
+/** Read one live reply through its feature's declared shapes. */
+export function replyValue(stored: StoredEvidence, reply: string): CardValue {
+  const shapes = REPLY_SHAPES[stored.featureId]
+  if (shapes === undefined) fail(stored, "byte-reply", "a reply with no declared shape for this feature")
+  for (const shape of shapes) {
+    const value = SHAPES[shape](reply, stored)
+    if (value) return value
+  }
+  return withheld(reply)
+}
+
+/** Whether a stored reply may appear in the public trace as written (it fits a declared shape). */
+export function replyPublishable(stored: StoredEvidence, reply: string): boolean {
+  return "shown" in replyValue(stored, reply)
+}
+
+/**
+ * Assertion `observed` values a trace may carry for a live terminal, per feature. The reverse-wrap step table
+ * reads its measured cursor reports; every other live observation is worded by its template instead.
+ */
+export const OBSERVED_SHAPES: Readonly<Record<string, (observed: string) => boolean>> = {
+  "cursor.reverse-wrap": (observed) => {
+    if (!observed.startsWith("{")) return false
+    const parsed: unknown = JSON.parse(observed)
+    return (
+      isRecord(parsed) &&
+      Object.keys(parsed).every((key) => key === "measured") &&
+      Array.isArray(parsed.measured) &&
+      parsed.measured.every(
+        (step) =>
+          isRecord(step) &&
+          ["home", "wrapped", "reverted", "rewrapped", "held"].includes(step.step as string) &&
+          (step.report === null ||
+            (isRecord(step.report) &&
+              Number.isSafeInteger(step.report.row) &&
+              Number.isSafeInteger(step.report.col) &&
+              Object.keys(step.report).length === 2)),
+      )
+    )
+  },
+}
+
+/**
+ * App-state reads (window title, icon name, working directory, line counts, an outer terminal's command log):
+ * the paths into the stored callback that a card names, per feature. A feature may declare several, one per
+ * stored form; the first whose paths the record holds is read. A path ending in `?` may be absent. A title
+ * or path reading is shown only when it is text this probe wrote, or absent; any other value is described.
+ * The app's own record of commands (`reader` in the callback) needs no entry: it is read the same way for all.
+ */
+export type AppStateRead =
+  | { read: "readings"; surface: string; readings: ReadonlyArray<readonly [label: string, path: string]> }
+  | { read: "sequence"; surface: string; set: string; readings: string; after: string }
+  /** `endedBy` names an earlier count: when lines were left there the test ended, and this count is stored as null. */
+  | {
+      read: "counts"
+      surface: string
+      counts: ReadonlyArray<readonly [label: string, path: string, endedBy?: string]>
+    }
+  | { read: "outer-log"; command: string; control: string }
+  /** #33630: Screen's reverse video, read from the outer record's findings beside the row's own pixel outcome. */
+  | { read: "outer-reverse" }
+  /** A command that must print nothing: a printed control moves the cursor, then each report must leave it. */
+  | { read: "cursor"; command: string }
+  /** A multiplexer's stored OSC 9;4 progress, read after each write (#44175). */
+  | { read: "mux-progress" }
+  /** The link an app keeps for each character of the row, against the one the test put there (#44175). */
+  | { read: "links" }
+
+const ICON_AND_TITLE: AppStateRead = {
+  read: "readings",
+  surface: "icon name and window title",
+  readings: [
+    ["icon name", "iconAfter"],
+    ["window title", "titleAfter"],
+  ],
+}
+const ICON_AND_TITLE_STORED: AppStateRead = {
+  read: "readings",
+  surface: "window title",
+  readings: [
+    ["the window title before", "before"],
+    ["the window title after the test", "title"],
+    ["the window title after the restore", "restored"],
+  ],
+}
+const TITLE_STACK: AppStateRead = {
+  read: "readings",
+  surface: "window title",
+  readings: [
+    ["after the push and pop", "popFixture.restored"],
+    ["at the end", "restored"],
+  ],
+}
+const LINE_TOTALS: AppStateRead = {
+  read: "counts",
+  surface: "the terminal's lines, history included",
+  counts: [
+    ["before the test wrote more lines", "baseline.totalLines"],
+    ["after", "scroll.totalLines"],
+  ],
+}
+
+export const APP_STATE_READS: Readonly<Record<string, readonly AppStateRead[]>> = {
+  "extensions.osc0-icon-title": [ICON_AND_TITLE, ICON_AND_TITLE_STORED],
+  "extensions.osc1-icon": [ICON_AND_TITLE],
+  "device.xtwinops-22": [TITLE_STACK],
+  "device.xtwinops-23": [TITLE_STACK],
+  "extensions.osc2-title": [
+    { read: "sequence", surface: "window title", set: "values", readings: "readings", after: "negative" },
+  ],
+  "extensions.osc7-cwd": [
+    { read: "sequence", surface: "working directory", set: "paths", readings: "readings", after: "negative" },
+  ],
+  "erase.screen.scrollback": [
+    {
+      read: "counts",
+      surface: "the lines of history above the screen",
+      counts: [
+        ["before the erase", "before"],
+        ["after it", "after"],
+        ["after more lines were written", "alive", "after"],
+      ],
+    },
+    {
+      read: "counts",
+      surface: "the multiplexer's lines of history",
+      counts: [
+        ["before the erase", "muxHistory.before"],
+        ["after it", "muxHistory.after"],
+      ],
+    },
+  ],
+  "scrollback.accumulate": [LINE_TOTALS],
+  "scrollback.total-lines": [LINE_TOTALS],
+  "extensions.osc720-scroll-up": [
+    {
+      read: "counts",
+      surface: "how many lines the view was scrolled back",
+      counts: [
+        ["before the command", "readings.baseline.viewportOffset"],
+        ["after it", "readings.afterOsc720.viewportOffset"],
+        ["after a known scroll command", "readings.afterCopyModeControl.viewportOffset?"],
+      ],
+    },
+  ],
+  "extensions.osc7577-silent": [{ read: "cursor", command: "OSC 7577 program-resume report" }],
+  "extensions.osc88-silent": [{ read: "cursor", command: "OSC 88 resume command" }],
+  "extensions.osc8": [{ read: "links" }],
+  "extensions.osc9-progress": [{ read: "mux-progress" }],
+  "extensions.osc7501-silent": [{ read: "cursor", command: "OSC 7501 program-status report" }],
+  "modes.reverse-video": [{ read: "outer-reverse" }],
+  "extensions.osc22-pointer": [
+    { read: "outer-log", command: "The pointer-shape command", control: "the title change sent after it" },
+  ],
+  // #33630: rows a multiplexer subject decides from the outer terminal's command record (Screen 5.0.3, @cto 54b531b4,
+  // 04909b3f). Only a record carrying outerCommands takes this read; every other subject keeps its own evidence.
+  "extensions.kitty-graphics": [
+    { read: "outer-log", command: "The Kitty graphics query", control: "the title change sent after it" },
+  ],
+  "extensions.osc701-locale": [
+    { read: "outer-log", command: "The OSC 701 locale query", control: "the title change sent after it" },
+  ],
+  "extensions.osc702-version": [
+    { read: "outer-log", command: "The OSC 702 version query", control: "the title change sent after it" },
+  ],
+  "extensions.osc776-cell-size": [
+    { read: "outer-log", command: "The OSC 776 cell-size query", control: "the title change sent after it" },
+  ],
+  "extensions.osc7770-font-size": [
+    { read: "outer-log", command: "The OSC 7770 font-size query", control: "the title change sent after it" },
+  ],
+  "sgr.underline-color-indexed": [
+    {
+      read: "outer-log",
+      command: "The SGR 58 indexed underline-colour command",
+      control: "the title change sent after it",
+    },
+  ],
+  "sgr.underline-color-rgb": [
+    {
+      read: "outer-log",
+      command: "The SGR 58 RGB underline-colour command",
+      control: "the title change sent after it",
+    },
+  ],
+  "sgr.underline.color": [
+    {
+      read: "outer-log",
+      command: "The SGR 58 RGB underline-colour command",
+      control: "the title change sent after it",
+    },
+  ],
+  "sgr.underline-color-reset": [
+    { read: "outer-log", command: "The SGR 59 underline-colour reset", control: "the title change sent after it" },
+  ],
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Reading the stored record into facts.
+// ---------------------------------------------------------------------------------------------------------
+
+function waitOf(stored: StoredEvidence, query: StoredQuery): Wait {
+  if (query.reason === "sentinel") {
+    const graceMs = query.sentinel?.graceMs
+    if (graceMs === undefined || !Number.isSafeInteger(graceMs)) {
+      return fail(stored, "no-reply", "a fenced query without its grace time")
+    }
+    return { kind: "fence", graceMs }
+  }
+  if (query.reason === "timeout") {
+    if (query.timeoutMs === undefined) return { kind: "limit" }
+    if (!Number.isSafeInteger(query.timeoutMs)) fail(stored, "no-reply", "a timed-out query with a bad time limit")
+    return { kind: "limit", ms: query.timeoutMs }
+  }
+  return fail(stored, "no-reply", `a query that got no reply with reason ${JSON.stringify(query.reason)}`)
+}
+
+const answered = (query: StoredQuery) => Array.isArray(query.match) && typeof query.match[0] === "string"
+
+function parseEmbeddedJson(value: unknown): unknown {
+  if (typeof value !== "string" || !/^\s*[[{]/.test(value)) return undefined
+  return JSON.parse(value)
+}
+
+/** Collect every capture object nested in a callback (direct, `.capture`, `.fixtures[]`, or `[{ response }]`). */
+function captureObjects(callback: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  const push = (value: unknown): void => {
+    if (isRecord(value)) out.push(value)
+  }
+  if (Array.isArray(callback)) {
+    for (const item of callback) {
+      push(item)
+      if (isRecord(item)) push(parseEmbeddedJson(item.response))
+    }
+    return out
+  }
+  if (!isRecord(callback)) return out
+  push(callback)
+  push(parseEmbeddedJson(callback.capture))
+  if (Array.isArray(callback.fixtures)) {
+    for (const fixture of callback.fixtures) {
+      push(isRecord(fixture) ? fixture : parseEmbeddedJson(fixture))
+    }
+  }
+  return out
+}
+
+function readRegion(value: unknown): Region | undefined {
+  if (!isRecord(value)) return undefined
+  const { top, left, bottom, right } = value
+  return [top, left, bottom, right].every((n) => Number.isSafeInteger(n))
+    ? { top: top as number, left: left as number, bottom: bottom as number, right: right as number }
+    : undefined
+}
+
+function regionFromStart(record: Record<string, unknown>): Region | undefined {
+  const startRow = record.startRow
+  const startCol = record.startCol
+  if (!Number.isSafeInteger(startRow) || !Number.isSafeInteger(startCol)) return undefined
+  const sampleCells = Number.isSafeInteger(record.sampleCells)
+    ? (record.sampleCells as number)
+    : typeof record.sample === "string" && record.sample.length > 0
+      ? record.sample.length
+      : 1
+  return {
+    top: startRow as number,
+    bottom: startRow as number,
+    left: startCol as number,
+    right: (startCol as number) + Math.max(1, sampleCells) - 1,
+  }
+}
+
+function regionOf(stored: StoredEvidence): Region | undefined {
+  for (const obj of captureObjects(stored.callback)) {
+    const direct = readRegion(obj.region)
+    if (direct) return direct
+    const fromStart = regionFromStart(obj)
+    if (fromStart) return fromStart
+    if (isRecord(obj.samples)) {
+      const nestedStart = regionFromStart(obj.samples)
+      if (nestedStart) return nestedStart
+    }
+  }
+  for (const assertion of stored.assertions) {
+    const quoted = /region (\{"top":\d+,"left":\d+,"bottom":\d+,"right":\d+\})/.exec(assertion.expected)?.[1]
+    if (quoted) return readRegion(JSON.parse(quoted))
+  }
+  return undefined
+}
+
+const isDigest = (value: unknown): value is string => typeof value === "string" && /^sha256:[0-9a-f]{64}$/.test(value)
+
+const REFLOW_OUTCOMES = new Set(["clipped", "preserved", "reflowed", "truncated", "wrapped"])
+
+type ScreenResult = { region?: Region; outcome: ScreenOutcome; detail?: ScreenDetail }
+
+function screenTripleOutcome(
+  stored: StoredEvidence,
+  captures: readonly Record<string, unknown>[],
+): ScreenResult | undefined {
+  let matched: ScreenResult | undefined
+  for (const obj of captures) {
+    const { seed, after, expected, noAttribute: plain, ignored, walked } = obj
+    if (!isDigest(seed) || !isDigest(after) || !isDigest(expected)) continue
+    let outcome: ScreenOutcome
+    // A colour probe's plain-text or walked-parameter frame can equal its expected frame; that match is then the fact.
+    if (isDigest(plain) && after === plain) outcome = "plain"
+    else if (isDigest(walked) && after === walked) outcome = "walked"
+    else if (after === expected) outcome = "expected"
+    else if (after === seed) outcome = "unchanged"
+    else if (isDigest(ignored) && after === ignored) outcome = "ignored"
+    else outcome = "changed"
+    const region = readRegion(obj.region) ?? regionOf(stored)
+    if (stored.status === "unsupported" && outcome !== "expected") return { region, outcome }
+    matched ??= { region, outcome }
+  }
+  return matched
+}
+
+function blinkSpanMs(obj: Record<string, unknown>, timing: readonly unknown[]): number {
+  if (typeof obj.spanMs === "number" && Number.isFinite(obj.spanMs)) return Math.round(obj.spanMs)
+  const first = timing[0]
+  const last = timing[timing.length - 1]
+  if (
+    isRecord(first) &&
+    isRecord(last) &&
+    typeof first.styledCapturedAt === "number" &&
+    typeof last.styledCapturedAt === "number"
+  ) {
+    return Math.round(last.styledCapturedAt - first.styledCapturedAt)
+  }
+  return 0
+}
+
+function screenSamplesOutcome(
+  stored: StoredEvidence,
+  captures: readonly Record<string, unknown>[],
+): ScreenResult | undefined {
+  for (const obj of captures) {
+    const samples = obj.samples
+    if (!isRecord(samples)) continue
+    const region = readRegion(obj.region) ?? regionOf(stored)
+    if (stored.featureId === "extensions.osc5-special-color") {
+      const boldColour = boldColourScreen(samples, region, stored.status)
+      if (boldColour) return boldColour
+    }
+    if (isDigest(samples.target) && isDigest(samples.plain)) {
+      if (samples.target === samples.plain) return { region, outcome: "plain" }
+      if (isDigest(samples["single underline"]) && samples.target === samples["single underline"]) {
+        return { region, outcome: "single-underline" }
+      }
+      if (isDigest(samples["made-up"]) && samples.target === samples["made-up"]) return { region, outcome: "ignored" }
+      return { region, outcome: stored.status === "supported" ? "held" : "changed" }
+    }
+    if (isDigest(samples["B plain underline"])) {
+      const targets = Object.entries(samples)
+        .filter(([key, val]) => key.startsWith("C underline 58:") && isDigest(val))
+        .map(([, val]) => val as string)
+      if (targets.length > 0) {
+        if (targets.every((d) => d === samples["B plain underline"])) return { region, outcome: "plain-underline" }
+        return { region, outcome: stored.status === "supported" ? "held" : "changed" }
+      }
+    }
+    if (Array.isArray(samples.timing) && samples.timing.length > 0) {
+      const spanMs = blinkSpanMs(obj, samples.timing)
+      if (spanMs > 0) {
+        return {
+          region: regionFromStart(samples) ?? region,
+          outcome: stored.status === "supported" ? "held" : "unchanged",
+          detail: { kind: "blink", samples: samples.timing.length, spanMs },
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * OSC 5 index 0 paints the bold colour without answering the query, so its card reads the same-run frames: the
+ * bold sample after the set, its default frame, and plain text and a made-up command as controls. A reset that did
+ * not restore the default frame joins the method sentence rather than the result.
+ */
+function boldColourScreen(
+  samples: Record<string, unknown>,
+  region: Region | undefined,
+  status: string,
+): ScreenResult | undefined {
+  const { bold, plain, madeUp, target, after, restored } = samples
+  if (![bold, plain, madeUp, target, after, restored].every(isDigest)) return undefined
+  const saw =
+    status === "supported"
+      ? target !== bold && after === plain
+        ? "kept-set"
+        : undefined
+      : target === bold
+        ? "kept-default"
+        : after !== plain
+          ? "spread"
+          : undefined
+  if (!saw) return undefined
+  return {
+    region,
+    outcome: saw === "kept-set" ? "held" : saw === "spread" ? "changed" : "plain",
+    detail: { kind: "bold-colour", saw, resetRestored: restored === bold },
+  }
+}
+
+function screenSpecializedDetail(
+  stored: StoredEvidence,
+  cb: Record<string, unknown> | undefined,
+): ScreenResult | undefined {
+  if (stored.status !== "unsupported") return undefined
+  // Kitty Unicode placeholders: the criterion is a pixel comparison, and a pixel-only arm keeps no cell text, so the
+  // card reads what the probe itself compared — the placeholder rectangle with the image, the same cells without it,
+  // the blank rectangle before the ordinary placement, and that placement against its SGR reference.
+  if (stored.featureId === "extensions.kitty-graphics.unicode-placeholders") {
+    const parsed = parseEmbeddedJson(stored.assertions[0]?.observed)
+    const digests = isRecord(parsed) && isRecord(parsed.digests) ? parsed.digests : undefined
+    const withImage = Array.isArray(digests?.withImage) ? digests.withImage.filter(isDigest) : []
+    const withoutImage = isDigest(digests?.withoutImage) ? digests.withoutImage : undefined
+    const blank = isDigest(digests?.blank) ? digests.blank : undefined
+    const ordinary = isDigest(digests?.ordinary) ? digests.ordinary : undefined
+    const reference = isDigest(digests?.reference) ? digests.reference : undefined
+    if (withImage.length > 0 && withoutImage && blank) {
+      const stayedBlank = withImage.every((digest) => digest === blank) && withoutImage === blank
+      const placement = isRecord(parsed) && isRecord(parsed.virtualPlacement) ? parsed.virtualPlacement : undefined
+      const refused =
+        Array.isArray(placement?.match) &&
+        placement.match.some((part) => typeof part === "string" && part.includes("ENOTSUPPORTED"))
+      return {
+        region: isRecord(parsed)
+          ? (readRegion((parsed as { region?: unknown }).region) ?? regionOf(stored))
+          : regionOf(stored),
+        outcome: stayedBlank ? "unchanged" : "changed",
+        detail: {
+          kind: "placeholder",
+          stayedBlank,
+          refused,
+        },
+      }
+    }
+  }
+  if (cb) {
+    const settledRow = at(cb, "marker.settledRow")
+    if (
+      Number.isSafeInteger(settledRow) &&
+      typeof cb.targetFirstBandElapsedMs === "number" &&
+      typeof cb.throttledDurationMs === "number"
+    ) {
+      return {
+        outcome: "changed",
+        detail: {
+          kind: "smooth-scroll",
+          settledRow: settledRow as number,
+          firstElapsedMs: Math.round(cb.targetFirstBandElapsedMs),
+          throttledMs: Math.round(cb.throttledDurationMs),
+        },
+      }
+    }
+    if (stored.featureId === "extensions.font-ligatures" && Array.isArray(cb.samples)) {
+      return { outcome: "unchanged", detail: { kind: "ligatures" } }
+    }
+    if (isDigest(cb.bottom) && isDigest(cb.afterOsc720)) {
+      const stayedAtBottom = cb.afterOsc720 === cb.bottom
+      return { outcome: stayedAtBottom ? "unchanged" : "changed", detail: { kind: "scroll-up", stayedAtBottom } }
+    }
+    if (stored.featureId === "extensions.kitty-graphics.animation" && typeof cb.playbackElapsedMs === "number") {
+      const samples = Array.isArray(cb.playbackSamples)
+        ? cb.playbackSamples.flatMap((sample) => {
+            const digest = isRecord(sample) ? sample.digest : undefined
+            return isDigest(digest) ? [digest] : []
+          })
+        : []
+      // Each command the probe sent for the animation left a readback; a refusal there is the read the verdict
+      // rests on, and the bytes are never shown on a kitty-graphics card, so the card says it in words.
+      const readbacks = Array.isArray(cb.replies) ? cb.replies : []
+      const refused = readbacks.some((reply) => {
+        const readback = isRecord(reply) ? reply.readback : undefined
+        const match = isRecord(readback) ? readback.match : undefined
+        return Array.isArray(match) && match.some((part) => typeof part === "string" && part.includes("ENOTSUPPORTED"))
+      })
+      return {
+        region: readRegion(cb.region) ?? regionOf(stored),
+        outcome: samples.length > 1 && samples.every((digest) => digest === samples[0]) ? "unchanged" : "changed",
+        detail: {
+          kind: "animation",
+          elapsedMs: Math.round(cb.playbackElapsedMs),
+          refused,
+          samplesEqual: samples.length > 1 && samples.every((digest) => digest === samples[0]),
+        },
+      }
+    }
+    const fromCols = at(cb, "initial.cols")
+    const shrink = at(cb, "mainShrink.outcome")
+    const grow = at(cb, "mainGrow.outcome")
+    if (
+      Number.isSafeInteger(fromCols) &&
+      Number.isSafeInteger(cb.targetNarrowCols) &&
+      typeof shrink === "string" &&
+      REFLOW_OUTCOMES.has(shrink) &&
+      typeof grow === "string" &&
+      REFLOW_OUTCOMES.has(grow)
+    ) {
+      return {
+        outcome: "changed",
+        detail: { kind: "reflow", fromCols: fromCols as number, toCols: cb.targetNarrowCols as number, shrink, grow },
+      }
+    }
+    if (stored.featureId === "scrollback.viewport-hold-output") {
+      return { outcome: "changed", detail: { kind: "viewport-hold" } }
+    }
+  }
+  if (stored.featureId === "extensions.osc22-pointer") {
+    const parsed = parseEmbeddedJson(stored.assertions[0]?.observed)
+    const frames = isRecord(parsed) && Array.isArray(parsed.frames) ? parsed.frames : []
+    const baseline = frames.find((f) => isRecord(f) && typeof f.label === "string" && f.label.includes("baseline"))
+    const crosshair = frames.find((f) => isRecord(f) && typeof f.label === "string" && f.label.includes("crosshair"))
+    const unchanged =
+      isRecord(baseline) &&
+      isRecord(crosshair) &&
+      isDigest(baseline.pixelsDigest) &&
+      baseline.pixelsDigest === crosshair.pixelsDigest
+    return { outcome: unchanged ? "unchanged" : "changed", detail: { kind: "pointer", unchanged } }
+  }
+  return undefined
+}
+
+/** Extract a structured screen outcome and optional closed detail from recorded capture digests. */
+function screenResult(stored: StoredEvidence, kind: "screen" | "text-readback"): ScreenResult {
+  const captures = captureObjects(stored.callback)
+  const resolved =
+    screenTripleOutcome(stored, captures) ??
+    screenSamplesOutcome(stored, captures) ??
+    screenSpecializedDetail(stored, captures[0])
+  if (resolved) return resolved
+  // No stored comparison: the outcome is the cell's own decided result, which its assertions reached.
+  if (stored.assertions.length === 0) fail(stored, kind, "no stored comparison and no assertion")
+  if (stored.status === "supported") return { region: regionOf(stored), outcome: "held" }
+  if (stored.status === "unsupported") return { region: regionOf(stored), outcome: "unrecorded" }
+  return fail(stored, kind, `a screen read with status ${stored.status}`)
+}
+
+function readingValue(stored: StoredEvidence, value: unknown, path: string): CardValue {
+  if (value === undefined) fail(stored, "app-state", `no stored reading ${path}`)
+  if (value === null || value === "") return { absent: true }
+  if (typeof value !== "string") fail(stored, "app-state", `reading ${path} is not text`)
+  return wroteIt(value, stored) ? { shown: value } : withheld(value)
+}
+
+const optional = (path: string) => path.endsWith("?")
+const bare = (path: string) => path.replace(/\?$/, "")
+
+/** The first declared read whose required paths this record holds. */
+function declaredRead(stored: StoredEvidence): AppStateRead | undefined {
+  const required = (read: AppStateRead): string[] => {
+    if (read.read === "readings") return read.readings.map(([, path]) => path)
+    if (read.read === "sequence") return [read.set, read.readings, read.after]
+    if (read.read === "counts") return read.counts.map(([, path]) => path).filter((path) => !optional(path))
+    if (read.read === "cursor") return ["control", "readings"]
+    if (read.read === "mux-progress")
+      return ["before", "control", "secondControl", "indeterminate", "cleared", "restored"]
+    if (read.read === "links") return ["links"]
+    if (read.read === "outer-reverse") return ["outerCommands.findings", "pixels"]
+    return ["outerCommands"]
+  }
+  return APP_STATE_READS[stored.featureId]?.find((read) =>
+    required(read).every((path) => at(stored.callback, path) !== undefined),
+  )
+}
+
+function textList(stored: StoredEvidence, path: string): string[] {
+  const value = at(stored.callback, path)
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    fail(stored, "app-state", `reading ${path} is not a list of text`)
+  }
+  return value as string[]
+}
+
+/** Each character's stored link: its address, or null for none. */
+function linkList(stored: StoredEvidence, value: unknown): Array<string | null> {
+  if (
+    !Array.isArray(value) ||
+    !value.every(
+      (link) => at(link, "reported") === true && (at(link, "uri") === null || typeof at(link, "uri") === "string"),
+    )
+  ) {
+    fail(stored, "app-state", "a link read without an address or none for each character")
+  }
+  return (value as unknown[]).map((link) => at(link, "uri") as string | null)
+}
+
+function declaredFacts(stored: StoredEvidence, read: AppStateRead): EvidenceFacts {
+  if (read.read === "links") {
+    const kept = linkList(stored, at(stored.callback, "links"))
+    const put = linkList(stored, at(parseEmbeddedJson(stored.assertions[0]?.expected), "links"))
+    const linked = put.filter((uri) => uri !== null).length
+    if (kept.length !== put.length || linked === 0) {
+      fail(stored, "app-state", "a link read that does not cover the characters its assertion names")
+    }
+    return {
+      kind: "app-state",
+      read: "links",
+      linked,
+      carried: put.filter((uri, index) => uri !== null && kept[index] === uri).length,
+      beside: put.length - linked,
+      leaked: put.filter((uri, index) => uri === null && kept[index] !== null).length,
+    }
+  }
+  if (read.read === "readings") {
+    return {
+      kind: "app-state",
+      read: "readings",
+      surface: read.surface,
+      readings: read.readings.map(([label, path]) => ({
+        label,
+        value: readingValue(stored, at(stored.callback, path), path),
+      })),
+    }
+  }
+  if (read.read === "sequence") {
+    const set = textList(stored, read.set)
+    const readings = textList(stored, read.readings)
+    return {
+      kind: "app-state",
+      read: "sequence",
+      surface: read.surface,
+      set: set.length,
+      matched: set.filter((value, index) => readings[index] === value).length,
+      after: readingValue(stored, at(stored.callback, read.after), read.after),
+    }
+  }
+  if (read.read === "counts") {
+    return {
+      kind: "app-state",
+      read: "counts",
+      surface: read.surface,
+      counts: read.counts.flatMap(([label, path, endedBy]) => {
+        const lines = at(stored.callback, bare(path))
+        if (lines === undefined && optional(path)) return []
+        if (lines === null && endedBy !== undefined && Number(at(stored.callback, endedBy)) > 0) return []
+        if (!Number.isSafeInteger(lines)) fail(stored, "app-state", `count ${bare(path)} is not a whole number`)
+        return [{ label, lines: lines as number }]
+      }),
+    }
+  }
+  if (read.read === "cursor") {
+    // The cursor position each report must leave is the one the run's own assertion recorded.
+    const control = at(stored.callback, "control")
+    const readings = at(stored.callback, "readings")
+    const left = /leaves (cursor row \d+ col \d+)$/.exec(stored.assertions[0]?.expected ?? "")?.[1]
+    if (
+      typeof control !== "string" ||
+      !Array.isArray(readings) ||
+      !readings.every((reading) => typeof at(reading, "shown") === "string") ||
+      left === undefined
+    ) {
+      fail(stored, "app-state", "a cursor read without its control, its readings and the position they must leave")
+    }
+    return {
+      kind: "app-state",
+      read: "cursor",
+      command: read.command,
+      control: control.replace(/^cursor /, ""),
+      reports: readings.length,
+      unchanged: readings.filter((reading) => at(reading, "shown") === left).length,
+    }
+  }
+  if (read.read === "mux-progress") {
+    const labels: ReadonlyArray<readonly [key: string, label: string]> = [
+      ["before", "before any write"],
+      ["control", "the first control"],
+      ["secondControl", "the second control"],
+      ["indeterminate", "the indeterminate write"],
+      ["cleared", "the clear"],
+      ["restored", "the restore"],
+    ]
+    return {
+      kind: "app-state",
+      read: "mux-progress",
+      steps: labels.map(([key, label]) => {
+        const reading = at(stored.callback, key)
+        const state = at(reading, "state")
+        const value = at(reading, "value")
+        if (!Number.isSafeInteger(state) || !(value === null || Number.isSafeInteger(value))) {
+          fail(stored, "app-state", `a mux progress read without its ${key} state and value`)
+        }
+        return { label, state: state as number, value: value as number | null }
+      }),
+    }
+  }
+  if (read.read === "outer-reverse") {
+    const [held, blankReversed, drawnOnly, restored, lateSet] = [
+      "held",
+      "blankReversed",
+      "drawnOnly",
+      "restored",
+      "lateSet",
+    ].map((key) => at(stored.callback, `outerCommands.findings.${key}`))
+    const pixels = at(stored.callback, "pixels")
+    if (
+      [held, blankReversed, drawnOnly, restored, lateSet].some((value) => typeof value !== "boolean") ||
+      (pixels !== "supported" && pixels !== "unsupported")
+    ) {
+      fail(stored, "app-state", "a reverse-video outer read without its findings and the pixel outcome")
+    }
+    return {
+      kind: "app-state",
+      read: "outer-reverse",
+      route:
+        held && blankReversed
+          ? "both"
+          : held
+            ? "held"
+            : blankReversed
+              ? "redrawn"
+              : drawnOnly
+                ? "drawn-only"
+                : lateSet
+                  ? "late"
+                  : "none",
+      restored: restored as boolean,
+      reversed: pixels === "supported",
+    }
+  }
+  const sent = at(stored.callback, "outerCommands.targetSent")
+  const nonce = at(stored.callback, "outerCommands.detail.nonce")
+  const lines = at(stored.callback, "outerCommands.detail.unknown.lines")
+  const controls = at(stored.callback, "outerCommands.detail.commands.control")
+  if (
+    typeof sent !== "boolean" ||
+    typeof nonce !== "string" ||
+    !Array.isArray(lines) ||
+    !Number.isSafeInteger(controls)
+  ) {
+    fail(stored, "app-state", "an outer command log without the target, the control's text and the logged lines")
+  }
+  return {
+    kind: "app-state",
+    read: "outer-log",
+    command: read.command,
+    control: read.control,
+    sent,
+    controlArrived:
+      (controls as number) > 0 ||
+      (wroteIt(nonce, stored) && lines.some((line) => typeof line === "string" && line.includes(nonce))),
+  }
+}
+
+function appState(stored: StoredEvidence): EvidenceFacts {
+  const declared = declaredRead(stored)
+  if (declared) return declaredFacts(stored, declared)
+  const reader = at(stored.callback, "reader")
+  if (reader === "state") {
+    const [before, after, expected] = ["before", "after", "expected"].map((key) => at(stored.callback, `target.${key}`))
+    const [handledAfter, handledExpected] = ["after", "expected"].map((key) => at(stored.callback, `handled.${key}`))
+    if ([before, after, expected, handledAfter, handledExpected].some((v) => typeof v !== "string")) {
+      fail(stored, "app-state", "an app record without before, after and expected states")
+    }
+    return {
+      kind: "app-state",
+      read: "state",
+      target: after === expected ? "expected" : after === before ? "unchanged" : "other",
+      control: handledAfter === handledExpected ? "worked" : "failed",
+    }
+  }
+  if (reader === "report") {
+    const code = at(stored.callback, "target.code")
+    const reports = at(stored.callback, "target.reports")
+    const controlCode = at(stored.callback, "unknown.code")
+    const controlReports = at(stored.callback, "unknown.reports")
+    if (
+      typeof code !== "string" ||
+      !/^[0-9]{1,6}$/.test(code) ||
+      !Array.isArray(reports) ||
+      typeof controlCode !== "string" ||
+      !Array.isArray(controlReports)
+    ) {
+      fail(stored, "app-state", "an app log without the command code and its reports")
+    }
+    return {
+      kind: "app-state",
+      read: "report",
+      code,
+      listed: reports.includes(code),
+      controlListed: controlReports.includes(controlCode),
+    }
+  }
+  return fail(stored, "app-state", "no declared reading for this feature")
+}
+
+function notification(stored: StoredEvidence): EvidenceFacts {
+  const nonce = at(stored.callback, "nonce")
+  const deadlineMs = at(stored.callback, "deadlineMs")
+  const missed = at(stored.callback, "noNonceCallByDeadline")
+  if (typeof nonce !== "string" || !Number.isSafeInteger(deadlineMs) || typeof missed !== "boolean") {
+    fail(stored, "notification", "a notification record without its text, deadline and outcome")
+  }
+  return {
+    kind: "notification",
+    text: wroteIt(nonce, stored) ? { shown: nonce } : withheld(nonce),
+    delivered: !missed,
+    deadlineMs: deadlineMs as number,
+  }
+}
+
+function environment(stored: StoredEvidence): EvidenceFacts {
+  const declared = ENVIRONMENT_READS[stored.featureId]
+  if (!declared) fail(stored, "environment", "no declared variable for this feature")
+  const present = at(stored.callback, "present")
+  // The launch marker is the collector run's id, set in the environment of the terminal it started; equal
+  // means this terminal was started fresh for this run. Neither id is shown.
+  const marker = at(stored.callback, "launchMarker")
+  const runId = at(stored.callback, "runId")
+  if (typeof present !== "boolean" || typeof marker !== "string" || typeof runId !== "string") {
+    fail(stored, "environment", "an environment read without present, its launch marker and the run's id")
+  }
+  const facts = {
+    kind: "environment" as const,
+    variable: declared.variable,
+    launcher: typeof at(stored.callback, "mux") === "string" ? ("multiplexer" as const) : ("terminal" as const),
+    fresh: marker === runId,
+  }
+  if ("secret" in declared) {
+    // The record keeps only the length; there is no value to read, and none is looked for.
+    const length = at(stored.callback, "length")
+    if (!Number.isSafeInteger(length)) fail(stored, "environment", "a secret environment read without its length")
+    return {
+      ...facts,
+      value: present ? { withheld: { bytes: length as number, ours: false } } : { absent: true },
+    }
+  }
+  const value = at(stored.callback, "value")
+  if (typeof value !== "string") fail(stored, "environment", "an environment read without its value")
+  return {
+    ...facts,
+    value: !present ? { absent: true } : declared.value.test(value) ? { shown: value } : withheld(value),
+  }
+}
+
+/** Sort one stored result into its evidence kind and read the fields that kind's template needs. */
+export function evidenceFacts(stored: StoredEvidence): EvidenceFacts {
+  if (stored.replyFailure !== undefined) {
+    return {
+      kind: "reply-failure",
+      producer: stored.replyFailure.producer,
+      attempts: stored.replyFailure.attempts.map((attempt) => ({
+        sent: { shown: formatControlBytes(attempt.sent) },
+        received:
+          attempt.received === null
+            ? { absent: true }
+            : stored.replyFailure?.producer === "headless"
+              ? { shown: formatControlBytes(attempt.received) }
+              : stored.featureId in REPLY_SHAPES
+                ? replyValue(stored, attempt.received)
+                : (SHAPES.control(attempt.received) ?? withheld(attempt.received)),
+        timeoutMs: attempt.timeoutMs,
+        matchState: attempt.matchState,
+      })),
+    }
+  }
+  if (stored.status === "untestable") {
+    return {
+      kind: "untestable",
+      sent: stored.writes.length + stored.queries.length,
+      answered: stored.queries.filter(answered).length,
+      ...(stored.reasonCode !== undefined && { reasonCode: stored.reasonCode }),
+    }
+  }
+  if (stored.subjectKind === "lib") {
+    if (stored.parserState !== undefined) {
+      return {
+        kind: "library-state",
+        state:
+          typeof stored.parserState === "string" ? { shown: formatControlBytes(stored.parserState) } : { block: true },
+      }
+    }
+    const observed = stored.assertions.map((assertion) => assertion.observed).filter((value) => value !== "")
+    if (observed.length === 0) fail(stored, "library-state", "no parser state and no observed value")
+    return { kind: "library-state", state: { block: true } }
+  }
+  if (stored.assertionType === "process_environment") return environment(stored)
+  if (stored.assertionType === "notification") return notification(stored)
+  // App-state report/state logs (e.g. OSC 555 unhandled-command logs) stay app-state even if capture metadata sits alongside.
+  const readerKind = at(stored.callback, "reader")
+  if (readerKind === "report" || readerKind === "state") return appState(stored)
+  // A declared count can decide a buffer-state assertion even when setup also captured the screen.
+  if (stored.assertionType === "buffer_state" && "captures" in stored.exchangeExtra) {
+    const read = declaredRead(stored)
+    if (read?.read === "counts") return declaredFacts(stored, read)
+  }
+  if (stored.frameKinds.includes("text-cells")) {
+    const result = screenResult(stored, "text-readback")
+    return {
+      kind: "text-readback",
+      ...result,
+      reader: stored.os === "windows" ? "console host" : "app snapshot",
+    }
+  }
+  if (stored.assertionType === "screenshot" || "captures" in stored.exchangeExtra) {
+    return { kind: "screen", ...screenResult(stored, "screen") }
+  }
+  if (stored.assertionType === "buffer_state") return appState(stored)
+  if (stored.queries.length > 0) {
+    const replies = stored.queries
+      .filter(answered)
+      .map((query) =>
+        replyValue(stored, query.match?.[0] ?? fail(stored, "byte-reply", "an answered query without its reply")),
+      )
+    const silent = stored.queries.filter((query) => !answered(query)).map((query) => waitOf(stored, query))
+    if (replies.length > 0) return { kind: "byte-reply", queries: stored.queries.length, replies, silent }
+    return {
+      kind: "no-reply",
+      queries: stored.queries.length,
+      waits: silent,
+      readOnly: stored.queries.every((query) => query.sequence === ""),
+    }
+  }
+  return fail(stored, "none", "no query, screen read, environment read, app-state read or notification stored")
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The templates: one per kind, one or two sentences each.
+// ---------------------------------------------------------------------------------------------------------
+
+function words(value: CardValue): string {
+  if ("shown" in value) return value.shown
+  if ("absent" in value) return "nothing"
+  return `a value we don't show (${value.withheld.bytes} bytes, not text the test sent)`
+}
+
+/** A text reading (a title, a path, our nonce) in quotes; a described or absent value in words. */
+const quoted = (value: CardValue) => ("shown" in value ? `"${formatControlBytes(value.shown)}"` : words(value))
+
+function list(values: readonly string[]): string {
+  const head = values.slice(0, 4)
+  const more = values.length - head.length
+  return more > 0 ? `${head.join(", ")} and ${more} more` : head.join(", ")
+}
+
+const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`
+
+/**
+ * How the test waited for the replies that never came: behind a device check the terminal did answer (a
+ * fence), or up to a time limit. Older runs kept no time limit for a timed-out read.
+ */
+function waited(waits: readonly Wait[]): { fenced: true; ms: string } | { fenced: false; within: string } {
+  const ms = (values: number[]) => {
+    const unique = [...new Set(values)].sort((a, b) => a - b)
+    return unique.length === 1 ? `${unique[0]} ms` : `${unique[0]}–${unique.at(-1)} ms`
+  }
+  if (waits.every((wait) => wait.kind === "fence")) return { fenced: true, ms: ms(waits.map((wait) => wait.graceMs)) }
+  if (waits.some((wait) => wait.kind === "limit" && wait.ms === undefined)) {
+    return { fenced: false, within: "before the test stopped waiting" }
+  }
+  return {
+    fenced: false,
+    // Every limit wait holds its time here: a limit with none returned "before the test stopped waiting" above.
+    within: `within ${ms(waits.flatMap((wait) => (wait.kind === "fence" ? [wait.graceMs] : wait.ms === undefined ? [] : [wait.ms])))}`,
+  }
+}
+
+function rows(region: Region): string {
+  const span = (a: number, b: number, one: string) => (a === b ? `${one} ${a}` : `${one}s ${a}–${b}`)
+  return `${span(region.top, region.bottom, "row")}, ${span(region.left, region.right, "column")}`
+}
+
+const SCREEN_OUTCOME: Readonly<Record<ScreenOutcome, string>> = {
+  unchanged: "did not change.",
+  expected: "matched the expected result.",
+  changed: "changed, but not to the expected result.",
+  plain: "looked the same as plain text with no attribute set.",
+  ignored: "looked the same as when the command is ignored, not like the expected result.",
+  walked: "looked the same as when the color parameters are misread, with no underline color set.",
+  "single-underline": "rendered the same as a single underline.",
+  "plain-underline": "kept the plain underline with no color change.",
+  held: "showed the expected result.",
+  unrecorded: "did not match; individual cell contents were not recorded in this run's trace.",
+}
+
+const SAVE_RESTORE_PROBES = new Set([
+  "cursor.save-restore",
+  "cursor.ansi-save",
+  "cursor.ansi-restore",
+  "modes.altscreen-1048",
+])
+
+/** Parse a CPR reply formatted by formatControlBytes (`ESC [ r;c R`) into `r;c`. */
+function cprCoord(value: CardValue): string | undefined {
+  if (!("shown" in value)) return undefined
+  return /^ESC \[ (\d+;\d+) R$/.exec(value.shown)?.[1]
+}
+
+/** Plain explanation of what cursor-position replies prove (#37631). */
+function cursorReplySentence(probeId: string, replies: readonly CardValue[]): string | undefined {
+  if (replies.length < 2) return undefined
+  const coords = replies.map(cprCoord)
+  if (coords.some((c) => c === undefined)) return undefined
+  const positions = coords as string[]
+  if (SAVE_RESTORE_PROBES.has(probeId) && positions.length === 3) {
+    const [saved, moved, restored] = positions as [string, string, string]
+    return restored === saved
+      ? `Cursor saved at ${saved}, moved to ${moved}, restored: back at ${restored}.`
+      : `Cursor saved at ${saved}, moved to ${moved}, restored: stayed at ${restored} instead of ${saved}.`
+  }
+  if (probeId === "cursor.position-report") {
+    return `Reported cursor positions ${positions.join(", ")} as requested.`
+  }
+  if (probeId.startsWith("cursor.")) {
+    if (positions.length === 2) return `Cursor moved from ${positions[0]} to ${positions[1]}.`
+    if (positions.length === 3) {
+      return `Cursor started at ${positions[1]}, moved to ${positions[2]} (replies: ${positions.join(" → ")}).`
+    }
+    return `Cursor reported ${positions.join(" → ")} across the position checks.`
+  }
+  return undefined
+}
+
+function screenDetailSentences(detail: ScreenDetail, region?: Region): string[] {
+  switch (detail.kind) {
+    case "blink":
+      return [
+        `Sampled ${region ? rows(region) : "the styled cells"} ${detail.samples} times across ${detail.spanMs} ms.`,
+        "Those cells never changed between samples (no blink).",
+      ]
+    case "smooth-scroll":
+      return [
+        `Checked row ${detail.settledRow} of the screen during a throttled scroll.`,
+        `The content was already settled after ${detail.firstElapsedMs} ms, inside the ${detail.throttledMs} ms throttled window.`,
+      ]
+    case "ligatures":
+      return [
+        "Ligature cells matched isolated single-character controls.",
+        "Every cell matched its isolated glyph with no ligature substitution.",
+      ]
+    case "scroll-up":
+      return [
+        "Captured the viewport at the bottom and scrolled into history before sending OSC 720.",
+        detail.stayedAtBottom
+          ? "After OSC 720, the viewport matched the bottom frame and did not scroll up."
+          : "After OSC 720, the viewport did not match the scrolled history frame.",
+      ]
+    case "animation":
+      return [
+        detail.refused
+          ? "The terminal refused the animation command, and the frames look the same throughout playback."
+          : detail.samplesEqual
+            ? "The frames look the same throughout playback, and neither timed playback nor frame selection changed them."
+            : "The second frame appeared, but neither timed playback nor frame selection restored the first frame.",
+        `Compared ${region ? rows(region) : "the image cells"} of the screen across ${detail.elapsedMs} ms of animation playback.`,
+      ]
+    case "reflow":
+      return [
+        `Resized the terminal between ${detail.fromCols} and ${detail.toCols} columns and checked the screen cells.`,
+        `Lines were ${detail.shrink} on shrink and ${detail.grow} on grow rather than rewrapped.`,
+      ]
+    case "viewport-hold":
+      return [
+        "Scrolled into history and wrote new output while watching the viewport.",
+        "The screen returned to the bottom instead of holding its scrolled position.",
+      ]
+    case "placeholder":
+      // The outcome leads, like the pointer captures: a card's Received reads the first sentence. Both stored facts
+      // are named: the terminal's refusal of the placement, and the cells that look the same with and without it.
+      return [
+        detail.stayedBlank
+          ? detail.refused
+            ? "The terminal refused the placeholder image, and the cells look the same with and without it."
+            : "The placeholder cells look the same with the image in place and without it."
+          : "The placeholder cells changed when the image was placed.",
+        "Placed the image over the placeholder cells and compared the rectangle with the same cells without it.",
+      ]
+    case "bold-colour":
+      return [
+        detail.resetRestored
+          ? "Compared the bold sample on the screen before and after the command, with plain text and a made-up command as controls."
+          : "Compared the bold sample on the screen before and after the command, with plain text and a made-up command as controls; the reset afterwards did not restore its default frame.",
+        detail.saw === "kept-set"
+          ? "The bold text kept its color after the command."
+          : detail.saw === "spread"
+            ? "The command changed the color of normal text too."
+            : "The bold text kept its default color after the command.",
+      ]
+    case "pointer":
+      return [
+        detail.unchanged
+          ? "Pointer cursor matched the baseline after OSC 22."
+          : "Pointer cursor after OSC 22 did not match the expected crosshair and restore sequence.",
+        "Compared pointer-cursor captures after OSC 22 with the baseline capture.",
+      ]
+  }
+}
+
+const UNTESTABLE_REASON: Readonly<Record<string, string>> = {
+  permission: "the test needed a permission this run did not have",
+  "policy-refused": "this run's settings did not allow the test",
+}
+
+// An intersection, not Extract: the screen facts declare kind "screen" | "text-readback" in one member, which Extract
+// drops for either kind alone, leaving those two templates typed never.
+type Template<K extends EvidenceKind> = (facts: EvidenceFacts & { kind: K }, probeId: string) => string[]
+
+const TEMPLATES: { [K in EvidenceKind]: Template<K> } = {
+  "byte-reply": ({ replies, silent }, probeId) => {
+    const [only] = replies
+    const cursorProof = silent.length === 0 ? cursorReplySentence(probeId, replies) : undefined
+    const sent =
+      cursorProof ??
+      (replies.length === 1 && only !== undefined
+        ? `The terminal sent back ${words(only)}.`
+        : `The terminal sent back ${replies.length} replies: ${list(replies.map(words))}.`)
+    if (silent.length === 0) return [sent]
+    const other = silent.length === 1 ? "The other query" : `The other ${silent.length} queries`
+    const wait = waited(silent)
+    return [
+      sent,
+      wait.fenced
+        ? `${other} got no reply: the terminal answered the device check sent after ${silent.length === 1 ? "it" : "each one"}, and nothing else came within ${wait.ms}.`
+        : `${other} got no reply ${wait.within}.`,
+    ]
+  },
+  "no-reply": ({ queries, waits, readOnly }) => {
+    const wait = waited(waits)
+    if (!wait.fenced) {
+      if (readOnly) return [`The terminal sent nothing ${wait.within}.`]
+      return [
+        queries === 1
+          ? `No reply came back ${wait.within}.`
+          : `None of the ${queries} queries got a reply ${wait.within}.`,
+      ]
+    }
+    return [
+      queries === 1 ? "No reply came back to the query." : `None of the ${queries} queries got a reply.`,
+      `The terminal did answer the device check sent after ${queries === 1 ? "it" : "each one"}, and nothing else came within ${wait.ms}.`,
+    ]
+  },
+  environment: ({ variable, launcher, fresh, value }) => [
+    `The ${launcher} was ${fresh ? "started fresh for this run" : "not started fresh for this run"}, and ${
+      "absent" in value
+        ? `${variable} was not set in the environment it gave the test.`
+        : `it set ${variable} to ${quoted(value)} in the environment it gave the test.`
+    }`,
+  ],
+  screen: ({ region, outcome, detail }) => {
+    if (detail) return screenDetailSentences(detail, region)
+    if (outcome === "unrecorded") {
+      return [
+        region ? `Checked ${rows(region)} of the screen after the test.` : "Checked the screen after the test.",
+        "Individual cell contents were not recorded in this run's trace.",
+      ]
+    }
+    return [
+      region
+        ? `Compared ${rows(region)} of the screen with the expected result.`
+        : "Checked the screen after the test.",
+      `${region ? "Those cells" : "It"} ${SCREEN_OUTCOME[outcome]}`,
+    ]
+  },
+  "text-readback": ({ region, outcome, detail, reader }) => {
+    if (detail) return screenDetailSentences(detail, region)
+    return [
+      `Read ${region ? rows(region) : "the screen"} as text from ${
+        reader === "console host" ? "the console host's buffer" : "the terminal's own text snapshot"
+      }, not from its pixels.`,
+      `${region ? "Those cells" : "It"} ${SCREEN_OUTCOME[outcome]}`,
+    ]
+  },
+  "app-state": (facts) => {
+    if (facts.read === "readings") {
+      return [
+        `Read the ${facts.surface} back after the test: ${facts.readings
+          .map(({ label, value }) => `${label}, ${"absent" in value ? "not set" : quoted(value)}`)
+          .join("; ")}.`,
+      ]
+    }
+    if (facts.read === "sequence") {
+      return [
+        `Set the ${facts.surface} ${plural(facts.set, "time")} and read it back each time: ${facts.matched} of ${facts.set} readings matched.`,
+        "absent" in facts.after
+          ? "A made-up command then left it empty."
+          : `A made-up command then left it at ${quoted(facts.after)}.`,
+      ]
+    }
+    if (facts.read === "counts") {
+      const counts = facts.counts.map(({ label, lines }) => `${lines} ${label}`)
+      return [
+        `Counted ${facts.surface}: ${counts.slice(0, -1).join(", ")}${counts.length > 1 ? " and " : ""}${counts.at(-1)}.`,
+      ]
+    }
+    if (facts.read === "links") {
+      return [
+        "Read the app's own record of the link on each character.",
+        facts.carried === facts.linked && facts.leaked === 0
+          ? `All ${facts.linked} characters the link was put on carry its address, and the ${facts.beside} beside them carry no link.`
+          : `Of the ${facts.linked} characters the link was put on, ${facts.carried} had its address; of the ${facts.beside} beside them, ${facts.leaked} had a link.`,
+      ]
+    }
+    if (facts.read === "mux-progress") {
+      const steps = facts.steps.map(
+        ({ label, state, value }) => `${label}: state ${state}${value === null ? ", no value" : ` at ${value}%`}`,
+      )
+      return [`Read the multiplexer's stored OSC 9;4 progress after each write — ${steps.join("; ")}.`]
+    }
+    if (facts.read === "outer-reverse") {
+      const route = {
+        both: "Screen passed ESC[?5h on to it and redrew the screen reversed",
+        held: "Screen passed ESC[?5h on to it",
+        redrawn: "Screen redrew the screen reversed itself",
+        "drawn-only": "Screen reversed drawn cells only",
+        late: "Screen passed ESC[?5h on only after the next control, so not while the screen was read",
+        none: "Screen neither passed ESC[?5h on nor redrew the screen reversed",
+      }[facts.route]
+      return [
+        "Read the outer terminal's own log of the commands it got, and the colours of eight blank cells.",
+        `${route}; the blank cells read ${facts.reversed ? "reversed" : "unchanged"}, and ESC[?5l ${facts.restored ? "restored the original colours" : "did not restore them"}.`,
+      ]
+    }
+    if (facts.read === "outer-log") {
+      return [
+        "Read the outer terminal's own log of the commands it got.",
+        `${facts.command} ${facts.sent ? "reached it" : "did not reach it"}${
+          facts.controlArrived ? `${facts.sent ? ", and" : ", but"} ${facts.control} did.` : "."
+        }`,
+      ]
+    }
+    if (facts.read === "cursor") {
+      return [
+        `Printed two letters, which moved the cursor to ${facts.control}; then sent each ${facts.command} form, ${plural(facts.reports, "report")} in all.`,
+        facts.unchanged === facts.reports
+          ? "Cursor-position replies showed all reports left the cursor in place."
+          : `The cursor moved after ${facts.reports - facts.unchanged} of ${facts.reports} reports.`,
+      ]
+    }
+    if (facts.read === "state") {
+      return [
+        "Read the app's own record of the command before and after it.",
+        facts.target === "expected"
+          ? "It changed to what the command sets."
+          : `${facts.target === "unchanged" ? "It did not change" : "It changed, but not to what the command sets"}${
+              facts.control === "worked" ? ", though a known command did change it." : "."
+            }`,
+      ]
+    }
+    return [
+      "Read the app's own log of commands it does not handle.",
+      `It ${facts.listed ? "listed" : "did not list"} OSC ${facts.code}${
+        facts.controlListed ? ", and it also listed a made-up command we sent to compare." : "."
+      }`,
+    ]
+  },
+  notification: ({ text, delivered, deadlineMs }) => [
+    `Sent a desktop notification with the text ${quoted(text)}.`,
+    delivered
+      ? `It reached the desktop within ${deadlineMs} ms.`
+      : `No notification with that text reached the desktop within ${deadlineMs} ms.`,
+  ],
+  untestable: ({ sent, answered: replies, reasonCode }) => {
+    const why = reasonCode === undefined ? undefined : UNTESTABLE_REASON[reasonCode]
+    if (reasonCode !== undefined && why === undefined) throw new Error(`no wording for reason code ${reasonCode}`)
+    if (why) return [`Not run: ${why}.`]
+    if (sent === 0) return ["This terminal could not be tested for this feature, so nothing was sent."]
+    return [
+      `The test sent ${plural(sent, "sequence")} and got ${plural(replies, "reply", "replies")}.`,
+      "On this terminal, that cannot show whether the feature works.",
+    ]
+  },
+  "library-state": ({ state }) => [
+    "block" in state ? "The library's state after the test is shown below." : `The library sent back ${words(state)}.`,
+  ],
+  "reply-failure": ({ producer, attempts }) => {
+    if (attempts.length === 0) {
+      return [
+        producer === "TTY"
+          ? "No reply trace was recorded for this query."
+          : "No library reply capture was recorded for this query.",
+      ]
+    }
+    const clauses = attempts.map((attempt) => {
+      const sent = words(attempt.sent)
+      if (attempt.matchState === "matched") {
+        return `sent ${sent} and got ${words(attempt.received)} (matched)`
+      }
+      if (attempt.matchState === "timeout") {
+        const within = attempt.timeoutMs === null ? "before the timeout" : `within ${attempt.timeoutMs} ms`
+        return "absent" in attempt.received
+          ? `sent ${sent} and got no reply ${within}`
+          : `sent ${sent} and got ${words(attempt.received)} before the ${attempt.timeoutMs ?? 0} ms timeout`
+      }
+      return "absent" in attempt.received
+        ? `sent ${sent} and got no reply`
+        : `sent ${sent} and got ${words(attempt.received)} (no match)`
+    })
+    return [`${producer === "headless" ? "The library test" : "The test"} ${clauses.join("; ")}.`]
+  },
+}
+
+/** Word structured reply-failure fields through the evidence-message module (#37342). */
+export function replyFailureSentence(featureId: string, replyFailure: ReplyFailureEvidence, runId = "live"): string {
+  const stored: StoredEvidence = {
+    runId,
+    featureId,
+    subjectKind: replyFailure.producer === "headless" ? "lib" : "term",
+    os: null,
+    status: "probe-invalid",
+    frameKinds: [],
+    writes: [],
+    queries: [],
+    exchangeExtra: {},
+    assertions: [],
+    replyFailure,
+  }
+  return evidenceSentences(featureId, evidenceFacts(stored)).join(" ")
+}
+
+/** Word one result's evidence: one or two sentences, or a build error naming the probe and the kind. */
+export function evidenceSentences(probeId: string, facts: EvidenceFacts): string[] {
+  if (!(EVIDENCE_KINDS as readonly string[]).includes(facts.kind)) {
+    throw new Error(`evidence for ${probeId} (kind ${String(facts.kind)}): unknown evidence kind`)
+  }
+  let sentences: string[]
+  try {
+    sentences = (TEMPLATES[facts.kind] as Template<EvidenceKind>)(facts as never, probeId)
+  } catch (error) {
+    throw new Error(`evidence for ${probeId} (kind ${facts.kind}): ${(error as Error).message}`)
+  }
+  if (sentences.length < 1 || sentences.length > 2 || sentences.some((s) => !/^[A-Z].*[.]$/s.test(s))) {
+    throw new Error(`evidence for ${probeId} (kind ${facts.kind}): template returned ${JSON.stringify(sentences)}`)
+  }
+  return sentences
+}

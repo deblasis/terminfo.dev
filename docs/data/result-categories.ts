@@ -1,0 +1,171 @@
+/**
+ * The one home of the bar's categories (#37761): their order, their mark and what each means in one plain line.
+ * The how-to-read page and every bar popover read these lines; no page keeps a second copy.
+ */
+import type { CurrentAggregate } from "./release-scope.ts"
+import type { PublicContextSummary, PublicRunMetadata } from "./public-results.ts"
+
+type SupportCounts = { supported: number; unsupported: number }
+
+export function compareSupport(a: SupportCounts, b: SupportCounts, nameA: string, nameB: string): number {
+  return b.supported - a.supported || a.unsupported - b.unsupported || nameA.localeCompare(nameB)
+}
+
+/** A missing answer includes an inconclusive test. App-only exclusions are already outside the total. */
+export function supportCounts(supported: number, unsupported: number, total: number, showTotal = false): string {
+  const yes = showTotal ? `${supported} of ${total}` : String(supported)
+  return `${yes} supported · ${unsupported} not supported · ${total - supported - unsupported} without a clear result`
+}
+
+export type CategoryId = "supported" | "unsupported" | "untestable" | "app-only" | "no-result"
+
+export interface ResultCategory {
+  readonly id: CategoryId
+  readonly label: string
+  /** The row marker in every result list: the mark is the bullet, nothing else is. */
+  readonly mark: string
+  /** The bar segment's colour class suffix (`bar-<style>`). */
+  readonly style: string
+  readonly meaning: string
+  /** Shown as a tab only when it has members (a disagreement is rare; the other four always show). */
+  readonly optional?: boolean
+  /** Never a bar segment: its features are outside the row's count (App only, #38772), so the bar never sizes them. */
+  readonly outsideBar?: boolean
+}
+
+const NO_RESULT_CATEGORY: ResultCategory = {
+  id: "no-result",
+  label: "No result yet",
+  mark: "—",
+  style: "none",
+  meaning: "We don't have a result for this yet.",
+}
+
+export const RESULT_CATEGORIES: readonly ResultCategory[] = [
+  {
+    id: "supported",
+    label: "Supported",
+    mark: "✓",
+    style: "yes",
+    meaning: "The terminal did it; the result shows what we sent and what came back.",
+  },
+  {
+    id: "unsupported",
+    label: "Unsupported",
+    mark: "✗",
+    style: "fail",
+    meaning: "We tested it and the terminal did not do it; each result shows the evidence.",
+  },
+  {
+    id: "untestable",
+    label: "Untestable",
+    mark: "?",
+    style: "partial",
+    meaning: "We can't run this test in this terminal; each result says why.",
+  },
+  {
+    id: "app-only",
+    label: "App only",
+    mark: "□",
+    style: "none",
+    meaning: "Only a terminal app can show this, so a library is not graded on it; each result says why.",
+    optional: true,
+    outsideBar: true,
+  },
+  NO_RESULT_CATEGORY,
+]
+
+/**
+ * The feature ids in each category, read from the bar's own fold (`idsByState`), so a tab's count and the bar's
+ * segment can never disagree. "No result yet" is every graded position the run did not decide.
+ */
+export function categoryIds(bar: Pick<CurrentAggregate, "idsByState">): Record<CategoryId, readonly string[]> {
+  const ids = bar.idsByState
+  return {
+    supported: ids.supported,
+    unsupported: ids.unsupported,
+    untestable: ids.untestable,
+    "app-only": ids["app-only"] ?? [],
+    "no-result": [...ids["probe-todo"], ...ids["probe-invalid"], ...(ids["probe-conflict"] ?? [])],
+  }
+}
+
+/** The same categories limited to one feature set (a Baseline card): a member it never measured is "No result yet". */
+export function categoryIdsWithin(
+  bar: Pick<CurrentAggregate, "idsByState"> | undefined,
+  within: readonly string[],
+): Record<CategoryId, readonly string[]> {
+  const all = bar ? categoryIds(bar) : undefined
+  const keep = new Set(within)
+  const decided = new Set<string>()
+  const out = {} as Record<CategoryId, string[]>
+  for (const { id } of RESULT_CATEGORIES) {
+    if (id === "no-result") continue
+    out[id] = (all?.[id] ?? []).filter((featureId) => keep.has(featureId))
+    for (const featureId of out[id]) decided.add(featureId)
+  }
+  out["no-result"] = within.filter((featureId) => !decided.has(featureId))
+  return out
+}
+
+/** A category's row mark (the evidence cell and every result list read it here). */
+export function categoryMark(id: CategoryId): string {
+  const category = RESULT_CATEGORIES.find((entry) => entry.id === id)
+  if (!category) throw new Error(`Unknown result category ${id}`)
+  return category.mark
+}
+
+/** One feature's category in a bar's own fold: the row mark and colour a result list shows for it. */
+export function categoryOf(bar: Pick<CurrentAggregate, "idsByState"> | undefined, featureId: string): ResultCategory {
+  const ids = bar ? categoryIds(bar) : undefined
+  const found = RESULT_CATEGORIES.find((category) => ids?.[category.id].includes(featureId))
+  return found ?? NO_RESULT_CATEGORY
+}
+
+/**
+ * Why a blank cell has no result, as the one class a published card may name (never the stored reason:
+ * @cto 760e9219 keeps an undecided test's reason out of every public card). The build reads the cell's
+ * own status and reason and keeps only this class; the sentence lives here, once.
+ */
+export type NoResultClass = "not-run" | "unclear" | "fault" | "not-allowed" | "no-observable" | "unknown"
+
+const NO_RESULT_SENTENCES: Readonly<Record<NoResultClass, string | undefined>> = {
+  "not-run": "Not tested yet on this system.",
+  unclear: "Tested, but the result was unclear.",
+  fault: "Tested, but we can't confirm the result yet.",
+  "not-allowed": "Not tested: our test isn't set up for this yet.",
+  "no-observable": "Our test can't measure this.",
+  unknown: undefined,
+}
+
+/** The one sentence a visitor reads for a blank cell of this class; none means "No result yet" stays. */
+export function noResultSentence(id: NoResultClass): string | undefined {
+  return NO_RESULT_SENTENCES[id]
+}
+
+export function blankResultSentence(
+  version: PublicContextSummary | PublicRunMetadata | undefined,
+  featureId: string,
+): string | undefined {
+  if (!version || !("featureResults" in version) || version.featureResults[featureId]) return undefined
+  const withdrawn = version.reopened?.[featureId]
+  if (withdrawn) return `${withdrawn}.`
+  return noResultSentence(version.noResult?.[featureId] ?? "not-run")
+}
+
+const NOT_ALLOWED =
+  /not admitted|Required grant missing|cannot be restored by it|no permitted pointer route|owner basis|not on a closed list|Recognized; effect not tested/
+const NOT_RUN = /^Not selected for this collection|has not started|no test was attempted|not attempted/i
+const NO_OBSERVABLE =
+  /real-surface input injection|CGEvent|Untestable \(no way to tell\)|needs a screenshot route|no (?:qualified |owned )?(?:viewport |desktop |icon |title )?(?:read|reader)|no way to (?:read|tell)|cannot read|no read method/i
+
+/** One blank cell's class, from its own status and the reason its run recorded. */
+export function noResultClass(status: string, reason: string): NoResultClass {
+  if (status === "probe-invalid" || status === "probe-conflict") return "fault"
+  if (status === "untestable") return "no-observable"
+  if (!reason || NOT_RUN.test(reason) || reason === "no reason stored") return "not-run"
+  if (NOT_ALLOWED.test(reason)) return "not-allowed"
+  if (NO_OBSERVABLE.test(reason)) return "no-observable"
+  if (status === "probe-todo") return "unclear"
+  return "unknown"
+}

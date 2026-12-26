@@ -1,0 +1,119 @@
+{
+  "macos": {
+    "label": "macOS",
+    "slug": "macos",
+    "tagline": "Measured in the real terminal windows, from Terminal.app to Ghostty.",
+    "description": "The results on this page come from the terminal apps themselves, running on macOS. A terminal is listed here when it ships a macOS build, even if we have not measured that build yet.",
+    "appTerminalIds": [
+      "ghostty",
+      "kitty",
+      "iterm2",
+      "terminal-app",
+      "warp",
+      "cursor",
+      "com.microsoft.VSCode",
+      "cmux",
+      "alacritty",
+      "wezterm"
+    ],
+    "parserBackendIds": ["vterm", "vt100", "xtermjs"],
+    "multiplexerIds": ["tmux", "screen"],
+    "untrackedTerminals": [],
+    "notes": [
+      "Alacritty, Ghostty, kitty and WezTerm also run on Linux. Their macOS results are measured separately, because the same version can behave differently on each system."
+    ],
+    "sources": [
+      { "label": "Apple Terminal User Guide", "url": "https://support.apple.com/guide/terminal/welcome/mac" },
+      { "label": "Ghostty docs", "url": "https://ghostty.org/docs" },
+      { "label": "iTerm2", "url": "https://iterm2.com/" },
+      { "label": "kitty", "url": "https://sw.kovidgoyal.net/kitty/" },
+      {
+        "label": "Warp install docs",
+        "url": "https://docs.warp.dev/getting-started/quickstart/installation-and-setup"
+      },
+      { "label": "Alacritty", "url": "https://alacritty.org/" },
+      { "label": "WezTerm downloads", "url": "https://wezterm.org/installation.html" },
+      { "label": "VS Code terminal docs", "url": "https://code.visualstudio.com/docs/terminal/getting-started" },
+      { "label": "Cursor download", "url": "https://cursor.com/en-US/download" }
+    ]
+  },
+  "linux": {
+    "label": "Linux",
+    "slug": "linux",
+    "tagline": "Terminal apps and multiplexers, measured on Linux.",
+    "description": "Alacritty, Ghostty, kitty, WezTerm and xterm are measured here as real apps, and so are four multiplexers. A terminal is listed when it ships a Linux build, even if we have not measured that build yet.",
+    "appTerminalIds": ["ghostty", "kitty", "warp", "cursor", "com.microsoft.VSCode", "alacritty", "wezterm", "xterm"],
+    "parserBackendIds": ["vterm", "vt100", "xtermjs"],
+    "multiplexerIds": ["tmux", "screen", "herdr", "zellij"],
+    "untrackedTerminals": [
+      {
+        "label": "foot",
+        "url": "https://codeberg.org/dnkl/foot",
+        "type": "app terminal",
+        "note": "Wayland-native terminal with modern protocol support; not yet represented by terminfo.dev probe files."
+      },
+      {
+        "label": "GNOME Terminal",
+        "url": "https://help.gnome.org/users/gnome-terminal/",
+        "type": "app terminal",
+        "note": "GTK/VTE terminal common on GNOME desktops; not yet represented by terminfo.dev probe files."
+      }
+    ],
+    "notes": [
+      "Results for a library, such as xterm.js or libvterm, show what its code does. They do not prove what a full terminal window does with fonts, the display or the keyboard.",
+      "tmux, GNU Screen, Zellij and herdr are included because they are operating-system-level workflow dependencies for many Linux users, even though they are multiplexers rather than terminal emulator windows."
+    ],
+    "sources": [
+      { "label": "Ghostty Linux docs", "url": "https://ghostty.org/docs/linux" },
+      { "label": "kitty", "url": "https://sw.kovidgoyal.net/kitty/" },
+      {
+        "label": "Warp install docs",
+        "url": "https://docs.warp.dev/getting-started/quickstart/installation-and-setup"
+      },
+      { "label": "Alacritty", "url": "https://alacritty.org/" },
+      { "label": "WezTerm Linux install", "url": "https://wezterm.org/install/linux.html" },
+      { "label": "VS Code terminal docs", "url": "https://code.visualstudio.com/docs/terminal/getting-started" },
+      { "label": "Cursor download", "url": "https://cursor.com/en-US/download" },
+      { "label": "foot source", "url": "https://codeberg.org/dnkl/foot" },
+      { "label": "GNOME Terminal help", "url": "https://help.gnome.org/users/gnome-terminal/" }
+    ]
+  },
+  "windows": {
+    "label": "Windows",
+    "slug": "windows",
+    "tagline": "Windows terminals, editor-integrated terminals, and the ConPTY layer.",
+    "description": "Windows apps can communicate through a console layer called ConPTY. That layer can change what reaches the terminal, so we check which features the terminal itself handles.",
+    "appTerminalIds": ["warp", "cursor", "com.microsoft.VSCode", "alacritty", "wezterm", "windows-terminal", "conhost", "mintty"],
+    "parserBackendIds": ["vterm", "vt100", "xtermjs"],
+    "multiplexerIds": [],
+    "untrackedTerminals": [
+      {
+        "label": "ConPTY",
+        "url": "https://devblogs.microsoft.com/commandline/windows-command-line-introducing-the-windows-pseudo-console-conpty/",
+        "type": "platform API",
+        "note": "Windows pseudo-console infrastructure used by terminal hosts; it is a platform layer, not a standalone terminal app."
+      }
+    ],
+    "notes": [
+      "ConPTY connects programs to the terminal. We list it separately because it isn’t a terminal app.",
+      "We leave a result blank when we can’t tell whether the terminal or the Windows console handled a command."
+    ],
+    "sources": [
+      { "label": "Windows Terminal source", "url": "https://github.com/microsoft/terminal" },
+      {
+        "label": "ConPTY introduction",
+        "url": "https://devblogs.microsoft.com/commandline/windows-command-line-introducing-the-windows-pseudo-console-conpty/"
+      },
+      {
+        "label": "Warp install docs",
+        "url": "https://docs.warp.dev/getting-started/quickstart/installation-and-setup"
+      },
+      { "label": "Alacritty", "url": "https://alacritty.org/" },
+      { "label": "WezTerm Windows install", "url": "https://wezterm.org/install/windows.html" },
+      { "label": "VS Code terminal docs", "url": "https://code.visualstudio.com/docs/terminal/getting-started" },
+      { "label": "Cursor download", "url": "https://cursor.com/en-US/download" },
+      { "label": "Windows Console Host (conhost)", "url": "https://learn.microsoft.com/en-us/windows/console/" },
+      { "label": "mintty", "url": "https://mintty.github.io/" }
+    ]
+  }
+}
