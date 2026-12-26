@@ -15,7 +15,11 @@ name: spike-seam-launch
 #
 # It asks one read-only op (notification-info) and prints Wintty's reply.
 
+# Triggered by a push, not workflow_dispatch: GitHub only registers a workflow
+# once its file is on the default branch, and this one lives on its own branch.
 on:
+  push:
+    branches: [spike/seam-launch-on-runner]
   workflow_dispatch:
 
 permissions:
