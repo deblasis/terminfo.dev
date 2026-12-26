@@ -759,7 +759,11 @@ function scanlineSizes(
   return sizes
 }
 
-/** One integer pitch, with at most the last stripe shorter; any other variation is a fractional pitch. */
+/**
+ * One integer pitch. The last stripe at the far edge may be clipped shorter or carry less than one
+ * cell of render remainder painted in the last cell's class (a framebuffer wider than the cell
+ * grid); validatePaint checks every remainder pixel carries that class.
+ */
 function acceptPitch(sizes: readonly number[], axis: "columns" | "rows"): { pitch: number; clip: number } {
   const pitch = sizes[0]
   if (pitch === undefined) throw new Error("Capture calibration measured no stripes")
@@ -769,16 +773,19 @@ function acceptPitch(sizes: readonly number[], axis: "columns" | "rows"): { pitc
     if (size === undefined) throw new Error("Capture calibration lost a measured stripe size")
     if (index === sizes.length - 1) {
       if (size > pitch) {
-        throw refusal(
-          `Capture calibration ${axis}: last stripe is ${size} px, longer than the ${pitch} px pitch; a clip can only shorten the far edge`,
-        )
+        if (size >= 2 * pitch) {
+          throw refusal(
+            `Capture calibration ${axis}: last stripe is ${size} px, more than one ${pitch} px cell longer than the grid`,
+          )
+        }
+        continue
       }
       clip = pitch - size
       continue
     }
     if (size !== pitch) {
       throw refusal(
-        `Capture calibration fractional pitch: stripes of ${pitch} and ${size} px on the ${axis} axis; only the last stripe at the far edge may be clipped`,
+        `Capture calibration fractional pitch: stripes of ${pitch} and ${size} px on the ${axis} axis; only the last stripe at the far edge may be clipped or carry a render remainder`,
       )
     }
   }

@@ -19,12 +19,7 @@
  * returns only two reads that agree, and refuses by name after SETTLE_PAIRS pairs that all differ.
  */
 import { spawnSync } from "node:child_process"
-import {
-  mapSnapshotToCells,
-  osascriptReply,
-  type OsascriptReply,
-  type TerminalTextRead,
-} from "./darwin-terminal-text.ts"
+import { osascriptReply, type OsascriptReply } from "./darwin-terminal-text.ts"
 
 /** About ten times the measured host-barrier-to-UIA maximum (5.3 ms over 40 hosted trials). */
 export const SETTLE_GAP_MS = 50
@@ -48,19 +43,34 @@ export type WindowsTerminalRows =
  * units, so the JSON is ASCII and no code page can change a character on the way out; the writer is
  * the raw stdout stream, so the shared console's own code page is never touched.
  */
-export function windowsTerminalTextScript(pid: number, rows: number): string {
+export function windowsTerminalTextScript(
+  pid: number,
+  rows: number,
+  className = "TermControl",
+  appLabel = "Windows Terminal",
+  settleGapMs: number = SETTLE_GAP_MS,
+): string {
   for (const [name, value] of [
     ["pid", pid],
     ["rows", rows],
+    ["settleGapMs", settleGapMs],
   ] as const) {
     if (!Number.isSafeInteger(value) || value < 1) {
-      throw new Error(`Windows Terminal text read: ${name} is not a count: ${String(value)}`)
+      throw new Error(`${appLabel} text read: ${name} is not a count: ${String(value)}`)
     }
+  }
+  if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(className)) {
+    throw new Error(`${appLabel} text read: class name is not a UIA class name: ${JSON.stringify(className)}`)
+  }
+  if (!/^[A-Za-z0-9 .-]+$/.test(appLabel)) {
+    throw new Error(`text read: app label has characters the diagnostic cannot carry: ${JSON.stringify(appLabel)}`)
   }
   return `$ErrorActionPreference = 'Stop'
 $ownerPid = ${String(pid)}
 $rows = ${String(rows)}
-$gapMs = ${String(SETTLE_GAP_MS)}
+$className = '${className}'
+$appLabel = '${appLabel}'
+$gapMs = ${String(settleGapMs)}
 $pairs = ${String(SETTLE_PAIRS)}
 $stdout = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object System.Text.UTF8Encoding($false)))
 function Send([string]$json) { $stdout.Write($json); $stdout.Flush() }
@@ -75,35 +85,39 @@ try {
   Add-Type -AssemblyName UIAutomationTypes
   $element = [System.Windows.Automation.AutomationElement]
   $scope = [System.Windows.Automation.TreeScope]
-  $byPid = New-Object System.Windows.Automation.PropertyCondition($element::ProcessIdProperty, $ownerPid)
-  $byClass = New-Object System.Windows.Automation.PropertyCondition($element::ClassNameProperty, 'TermControl')
+  $byClass = New-Object System.Windows.Automation.PropertyCondition($element::ClassNameProperty, $className)
   $controls = New-Object System.Collections.Generic.List[System.Windows.Automation.AutomationElement]
-  foreach ($window in $element::RootElement.FindAll($scope::Children, $byPid)) {
-    foreach ($control in $window.FindAll($scope::Descendants, $byClass)) { $controls.Add($control) }
+  # NOT RootElement.FindAll: that asks the desktop to enumerate every top-level window, and against
+  # an app whose enumeration does not answer it never returns (measured: 60 s cap, on a screen the
+  # app itself read in 1.7 s). The process reports its own main window; go straight to it.
+  $ownerProcess = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+  $windowHandle = if ($ownerProcess) { $ownerProcess.MainWindowHandle } else { [IntPtr]::Zero }
+  if ($windowHandle -eq [IntPtr]::Zero) {
+    Refuse ($appLabel + ' (pid ' + $ownerPid + ') reports no main window handle, so its ' + $className + ' cannot be reached')
+    exit 0
   }
+  $window = $element::FromHandle($windowHandle)
+  foreach ($control in $window.FindAll($scope::Descendants, $byClass)) { $controls.Add($control) }
   if ($controls.Count -ne 1) {
-    Refuse ('Windows Terminal (pid ' + $ownerPid + ') exposes ' + $controls.Count + ' TermControl elements; exactly one is required')
+    Refuse ($appLabel + ' (pid ' + $ownerPid + ') exposes ' + $controls.Count + ' ' + $className + ' elements; exactly one is required')
     exit 0
   }
   $pattern = $controls[0].GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
-  $start = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start
   $end = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::End
-  $line = [System.Windows.Automation.Text.TextUnit]::Line
   $document = $pattern.DocumentRange
   function Read-Screen {
     $ranges = $pattern.GetVisibleRanges()
-    if ($ranges.Length -ne 1) { throw ('the TermControl reports ' + $ranges.Length + ' visible ranges; exactly one is required') }
+    if ($ranges.Length -ne 1) { throw ('the ' + $className + ' reports ' + $ranges.Length + ' visible ranges; exactly one is required') }
     $visible = $ranges[0]
-    $cursor = $visible.Clone()
-    $cursor.MoveEndpointByRange($end, $cursor, $start)
+    # The screen is the TAIL of the text. Wintty's document is "scrollback + viewport"
+    # (NativeMethods.SurfaceReadScreenText), so its head is the oldest scrollback line; Windows Terminal
+    # clamps its visible range to the screen, where the tail of a screen-sized text is the same rows.
+    $all = $visible.GetText(-1).Split([char]10)
+    for ($i = 0; $i -lt $all.Length; $i++) { $all[$i] = $all[$i].TrimEnd([char]13) }
+    if ($all.Length -gt 1 -and $all[$all.Length - 1] -eq '') { $all = $all[0..($all.Length - 2)] }
+    $startIndex = [Math]::Max(0, $all.Length - $rows)
     $read = New-Object System.Collections.Generic.List[string]
-    while ($read.Count -lt $rows) {
-      $unit = $cursor.Clone()
-      $unit.ExpandToEnclosingUnit($line)
-      if ($unit.CompareEndpoints($start, $visible, $end) -ge 0) { break }
-      $read.Add($unit.GetText(-1))
-      if ($cursor.Move($line, 1) -eq 0) { break }
-    }
+    for ($i = $startIndex; $i -lt $all.Length; $i++) { $read.Add($all[$i]) }
     # WT ends its document below the later of the last non-space character and the cursor, and clamps
     # the visible range there: every row below that end holds no character (UiaTextRangeBase 1.21).
     $ended = $visible.CompareEndpoints($end, $document, $end) -ge 0
@@ -140,12 +154,22 @@ export const runPowerShell = (script: string, timeoutMs: number): PowerShellRepl
   )
 
 export interface WindowsTerminalTextOptions {
-  /** The WindowsTerminal.exe process the hosted receipt and this run's ancestry both name. */
+  /** The terminal process the hosted receipt and this run's ancestry both name. */
   readonly pid: number
   readonly rows: number
   readonly timeoutMs?: number
   /** Injection seam for tests; production runs powershell.exe. */
   readonly run?: (script: string) => PowerShellReply
+  /** The UIA class name of the terminal control; Windows Terminal's is TermControl, Wintty's TerminalControl. */
+  readonly className?: string
+  /** The app name each refusal names, so a refusal is not reported as another app's. */
+  readonly appLabel?: string
+  /**
+   * How long the two reads of a stability pair are spaced, in ms. A provider that caches its text
+   * (Wintty: 500 ms) needs a gap longer than its cache window, or two reads agree on one stale
+   * snapshot and the pair proves nothing.
+   */
+  readonly settleGapMs?: number
 }
 
 const unitRows = (value: unknown): readonly string[] | undefined =>
@@ -205,17 +229,21 @@ export function classifyPowerShellReply(
 /** The visible rows exactly as UI Automation returned them, before any cell mapping. */
 export function readWindowsTerminalRows(options: WindowsTerminalTextOptions): WindowsTerminalRows {
   const run = options.run ?? ((script: string) => runPowerShell(script, options.timeoutMs ?? 15_000))
-  const classified = classifyPowerShellReply(run(windowsTerminalTextScript(options.pid, options.rows)), {
-    subject: "Windows Terminal",
-    read: "the UI Automation read",
-    noun: "snapshot",
-  })
+  const appLabel = options.appLabel ?? "Windows Terminal"
+  const classified = classifyPowerShellReply(
+    run(windowsTerminalTextScript(options.pid, options.rows, options.className, options.appLabel, options.settleGapMs)),
+    {
+      subject: appLabel,
+      read: "the UI Automation read",
+      noun: "snapshot",
+    },
+  )
   if (classified.status === "refused") return classified
   const parsed = classified.value
   const rows = parsed.status === "read" && "rows" in parsed ? unitRows(parsed.rows) : undefined
   const documentEnded = "documentEnded" in parsed ? parsed.documentEnded : undefined
   if (rows === undefined || typeof documentEnded !== "boolean") {
-    return { status: "refused", reason: "Windows Terminal returned an unrecognised snapshot" }
+    return { status: "refused", reason: `${appLabel} returned an unrecognised snapshot` }
   }
   // Fewer rows is a complete screen only when the visible range stopped at the document's end (AC2 run
   // 39782783915: 2 rows of 30 on a cleared screen); anywhere else it ended early, and the read refuses.
@@ -226,21 +254,6 @@ export function readWindowsTerminalRows(options: WindowsTerminalTextOptions): Wi
     }
   }
   return { status: "read", rows, documentEnded }
-}
-
-/** Read Windows Terminal's screen and map it onto cells with the macOS snapshot's own mapping. */
-export function readWindowsTerminalText(
-  options: WindowsTerminalTextOptions & { readonly cols: number },
-): TerminalTextRead {
-  const read = readWindowsTerminalRows(options)
-  if (read.status === "refused") return read
-  // Nothing above the screen is read, so nothing is dropped. WT keeps a row's trailing blanks, but the
-  // rows below its document's end are not in the document: each is blank, and the mapping pads and
-  // records it as a padded row.
-  const below = Array.from({ length: options.rows - read.rows.length }, () => "")
-  const cells = mapSnapshotToCells([...read.rows, ...below], options.cols, options.rows, 0)
-  if (typeof cells === "string") return { status: "refused", reason: cells }
-  return { status: "read", app: "windows-terminal", cells }
 }
 
 /** ESC#3 and ESC#4 (DECDHL) and ESC#6 (DECDWL) against the two writes that reset every row's

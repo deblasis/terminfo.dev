@@ -382,6 +382,27 @@ async function deliveryControl(
 }
 
 /**
+ * A click delivery control: the press proves the pointer is over the app, and the release that follows it
+ * is consumed here, with a no-op inject so a release already in flight is taken and none is injected.
+ *
+ * A click is press AND release. `read` answers with the first match and leaves the rest buffered (tty.ts
+ * readResponse), and both SGR_MOUSE and the patterns the measurements read with accept a release, so a
+ * control that stopped at its press left the measurement to read that release as its own report and never
+ * inject the wheel or drag it is there to measure. On Wintty that cost the wheel, the button-event and the
+ * alternate-scroll rows in different runs, every failure showing `control ...M` and `report ...m` at one cell.
+ * Which row it cost depended only on whether the release reached the buffer before the measurement's read.
+ */
+async function clickControl(
+  input: NonNullable<TermProbeSource["input"]>,
+  read: NonNullable<TermProbeSource["readInput"]>,
+  message: string,
+): Promise<string> {
+  const control = await deliveryControl(() => input.injectClick(1), read, SGR_MOUSE, message)
+  await read(SGR_MOUSE_RELEASE, 300, async () => {})
+  return control
+}
+
+/**
  * Reads a pressed key. `other` is what arrived in its place when no form the test reads did, "" for silence: a
  * hosted Mac's Ctrl+I reached Alacritty as a plain i, and the reason said that nothing had arrived (#44175).
  */
@@ -1303,10 +1324,9 @@ async function urxvtMouse(ctx: TermProbeSource): Promise<ProbeCallbackResult> {
     return skippedDecModeFallback(ctx, 1015, "urxvt mouse effect needs owned click injection and input readback")
   }
   return withMouseModes(ctx, async () => {
-    const control = await deliveryControl(
-      () => input.injectClick(1),
+    const control = await clickControl(
+      input,
       readInput,
-      SGR_MOUSE,
       "XTEST delivery control failed: click under 1000+1006 did not reach the app",
     )
     ctx.write(URXVT_CLICK_SETUP)
@@ -1339,12 +1359,7 @@ async function x10Mouse(ctx: TermProbeSource): Promise<ProbeCallbackResult> {
   // #32582 (@cto d590724a): the control leaves 1000 and 1006 before mode 9 is set; with 1006 still on, a terminal
   // honouring 9 answers in SGR form.
   const control = await withMouseModes(ctx, () =>
-    deliveryControl(
-      () => input.injectClick(1),
-      readInput,
-      SGR_MOUSE,
-      "XTEST delivery control failed: click under 1000+1006 did not reach the app",
-    ),
+    clickControl(input, readInput, "XTEST delivery control failed: click under 1000+1006 did not reach the app"),
   )
   ctx.write(X10_MOUSE_SET)
   try {
@@ -1393,10 +1408,9 @@ async function buttonEventMouse(ctx: TermProbeSource): Promise<ProbeCallbackResu
     )
   }
   return withMouseModes(ctx, async () => {
-    const control = await deliveryControl(
-      () => input.injectClick(1),
+    const control = await clickControl(
+      input,
       readInput,
-      SGR_MOUSE,
       "XTEST delivery control failed: click under 1000+1006 did not reach the app",
     )
     ctx.write(BUTTON_EVENT_MOUSE_SET)
@@ -1427,10 +1441,9 @@ async function pixelMouse(ctx: TermProbeSource): Promise<ProbeCallbackResult> {
     return skippedDecModeFallback(ctx, 1016, "pixel mouse effect needs owned click injection and input readback")
   }
   return withMouseModes(ctx, async () => {
-    const control = await deliveryControl(
-      () => input.injectClick(1),
+    const control = await clickControl(
+      input,
       readInput,
-      SGR_MOUSE,
       "XTEST delivery control failed: click under 1000+1006 did not reach the app",
     )
     const cell = sgrMouseCoords(control)
@@ -1489,10 +1502,9 @@ async function xtestClick(ctx: TermProbeSource): Promise<ProbeCallbackResult> {
   const readInput = ctx.readInput
   if (!input || !readInput) return xtestCoverage(undefined, inputMechanism(ctx))
   return withMouseModes(ctx, async () => {
-    const control = await deliveryControl(
-      () => input.injectClick(1),
+    const control = await clickControl(
+      input,
       readInput,
-      SGR_MOUSE,
       "XTEST delivery control failed: click under 1000+1006 did not reach the app",
     )
     const report = (await readInput(SGR_MOUSE, 1000, () => input.injectClick(1)))?.[0]
@@ -1516,10 +1528,9 @@ async function xtestWheel(ctx: TermProbeSource): Promise<ProbeCallbackResult> {
   const readInput = ctx.readInput
   if (!input || !readInput) return xtestCoverage(undefined, inputMechanism(ctx))
   return withMouseModes(ctx, async () => {
-    const control = await deliveryControl(
-      () => input.injectClick(1),
+    const control = await clickControl(
+      input,
       readInput,
-      SGR_MOUSE,
       "XTEST delivery control failed: click under 1000+1006 did not reach the app",
     )
     const report = (await readInput(SGR_MOUSE, 1000, () => input.injectClick(4)))?.[0]

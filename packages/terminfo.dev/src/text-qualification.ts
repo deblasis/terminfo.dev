@@ -124,6 +124,11 @@ export async function collectTextQualification({
         failures.push(cause)
       }
       try {
+        // Some UIA text providers report the document as "scrollback + viewport" (Wintty's
+        // SurfaceReadScreenText), so a screen clear leaves every scrolled-off fixture line in the
+        // document and the restored blank grid can never be blank. ED 3 clears the saved lines too;
+        // a provider whose document is the screen alone is unaffected.
+        ctx.write("\x1b[3J")
         const restored = await read("target", "text qualification restored blank grid")
         const expected = `sha256:${createHash("sha256")
           .update(Array.from({ length: grid.rows }, () => " ".repeat(grid.cols)).join("\n"))
