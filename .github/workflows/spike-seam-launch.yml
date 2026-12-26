@@ -48,12 +48,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/spike/app"
           curl -fsSL -o "$RUNNER_TEMP/spike/app.zip" \
             "https://github.com/deblasis/wintty/releases/download/${WINTTY_TAG}/${WINTTY_ASSET}"
-          actual="$(sha256sum "$RUNNER_TEMP/spike/app.zip" | cut -d' ' -f1)"
+          # sha256sum prefixes a backslash to a hash when it escapes the file name (a
+          # drive-letter path on Git for Windows); strip it before comparing.
+          actual="$(sha256sum "$RUNNER_TEMP/spike/app.zip" | cut -d' ' -f1 | tr -d '\\')"
           echo "asset sha256: $actual"
-          test "$actual" = "$WINTTY_SHA256"
-          powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$RUNNER_TEMP/spike/app.zip")' -DestinationPath '$(cygpath -w "$RUNNER_TEMP/spike/app")' -Force"
-          test -f "$RUNNER_TEMP/spike/app/Wintty.exe"
-          echo "app exe sha256: $(sha256sum "$RUNNER_TEMP/spike/app/Wintty.exe" | cut -d' ' -f1)"
+          if [ "$actual" != "$WINTTY_SHA256" ]; then echo "digest mismatch: want $WINTTY_SHA256" >&2; exit 1; fi
+          win_zip="$(cygpath -w "$RUNNER_TEMP/spike/app.zip")"; win_app="$(cygpath -w "$RUNNER_TEMP/spike/app")"
+          powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$win_zip' -DestinationPath '$win_app' -Force"
+          if [ ! -f "$RUNNER_TEMP/spike/app/Wintty.exe" ]; then echo "Wintty.exe missing after unpack; the zip's root has:" >&2; unzip -l "$RUNNER_TEMP/spike/app.zip" | head -8 >&2; exit 1; fi
+          echo "app exe sha256: $(sha256sum "$RUNNER_TEMP/spike/app/Wintty.exe" | cut -d' ' -f1 | tr -d '\\')"
 
       - name: Launch through seam-launch and ask the seam for one op
         shell: pwsh
