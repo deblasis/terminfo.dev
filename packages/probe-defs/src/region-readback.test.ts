@@ -13,6 +13,7 @@ import { createHash } from "node:crypto"
 import { describe, expect, test } from "vitest"
 import {
   captureRegionReadbackDecision,
+  regionScopedRead,
   captureRegionGeometry,
   captureRegionCallbackResult,
   colourOnlyAttempts,
@@ -3236,4 +3237,45 @@ test("calibratedScreenModeExemption accepts Warp primary vs calibrated alternate
     cropPositionRefusal({ id: "modes.alt-screen.enter", compared: uncalibrated, response: "{}", frames: [] })
       ?.tests?.[0]?.status,
   ).toBe("probe-invalid")
+})
+
+// The observer that anchors a pixel crop paints a sentinel pair and blanks it on restore, choosing the
+// pair from a PRE-PAINT frame on cells that frame shows as background, clear of every region the
+// request names (34240). A region row's seed is such a region, and on a terminal still drawing it that
+// frame shows the seed's cells blank: with the region unnamed the chooser painted at 2;2, the cell
+// editing.sl's K lands on a moment later, and the restore blanked it in every hosted Wintty run
+// (49516817294..49535369672), grading the row "a third distinct frame". Name the region on every read.
+test("a region row's reads keep the observer's sentinel pair out of the measured region", async () => {
+  const GEOMETRY = { cellWidth: 10, cellHeight: 20, textWidth: 800, textHeight: 480 }
+  const region = { top: 1, left: 1, bottom: 2, right: 9 }
+  const requests: { label: string; keepClear: readonly unknown[] | undefined }[] = []
+  const ctx = {
+    now: () => Date.now(),
+    rows: 24,
+    cols: 80,
+    captureGeometry: { geometry: GEOMETRY, source: "measured by complete raster calibration" },
+    write: () => {},
+    capture: async (request: {
+      role: ObservationFrame["role"]
+      label: string
+      cells?: CaptureCells
+      keepClear?: readonly CaptureCells[]
+    }) => {
+      requests.push({ label: request.label, keepClear: request.keepClear })
+      const digest = `sha256:${createHash("sha256").update(request.label).digest("hex")}`
+      return {
+        role: request.role,
+        label: request.label,
+        capturedAt: 1,
+        ref: digest,
+        regionDigest: digest,
+        pixelsDigest: digest,
+      }
+    },
+  } as unknown as TermProbeSource
+  // The read the row hands its decision is the one every capture goes through.
+  const read = regionScopedRead(ctx, region)!
+  await read({ role: "control", label: "seed", region, pixelGeometry: GEOMETRY })
+  expect(requests).toHaveLength(1)
+  expect(requests[0]!.keepClear).toEqual([region])
 })

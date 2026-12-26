@@ -1132,7 +1132,8 @@ async function runProbeBatchInRun(
     if (stopReason) {
       const pending = batch.results.find((result) => result.featureId === probe.id)
       if (!pending) throw new Error(`Native size stop ${probe.id} is outside initialized catalogue`)
-      const attempt = { scope: "none" as const }
+      // Decided at collection scope: the row was never sent, and probe-invalid requires a retained attempt.
+      const attempt = { scope: "collection" as const, startedAt: new Date().toISOString() }
       pending.status = "probe-invalid"
       pending.attempt = attempt
       pending.reason = stopReason
