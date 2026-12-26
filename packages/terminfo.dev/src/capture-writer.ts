@@ -16,10 +16,27 @@ type ConsoleHostRun = Pick<CapturedRunDraft, "runId" | "subject" | "rawReplies">
   results?: readonly ProbeResult[]
 }
 
-function replySource(sequence: string, reply: string): "host" | "terminal" | "none" {
+/**
+ * Queries the Windows console host does not answer itself, so a reply to one can only be the
+ * terminal's. In the conhost run the host answers DSR, DA, DECRQM, DECRQSS and the OSC colour
+ * queries itself with a pattern-matching reply before its own DA1; those stay the host's.
+ */
+function hostForwardsQuery(query: string): boolean {
+  return query === "\u001b[?u" || query.startsWith("\u001b]7501;?")
+}
+
+function replySource(sequence: string, reply: string, match?: unknown): "host" | "terminal" | "none" {
   const da1 = sequence !== DA1_QUERY && sequence.endsWith(DA1_QUERY) ? DA1_REPLY.exec(reply) : null
   if (da1 === null) return reply === "" ? "none" : "host"
-  if (da1.index > 0) return "host"
+  // The query is written first and the DA1 sentinel after it, so a terminal that answers writes
+  // its reply before the console host's DA1. That reply is the terminal's only for a query the
+  // host forwards (kitty keyboard flags, OSC 7501) and when the query's own pattern matched the
+  // bytes before the DA1 (the trace's `match`); every other pre-DA1 reply stays the host's.
+  if (da1.index > 0) {
+    const query = sequence.slice(0, -DA1_QUERY.length)
+    const matched = Array.isArray(match) && typeof match[0] === "string" && match[0] !== ""
+    return hostForwardsQuery(query) && matched && reply.slice(0, da1.index).includes(match[0]) ? "terminal" : "host"
+  }
   return da1.index + da1[0].length < reply.length ? "terminal" : "none"
 }
 
@@ -70,11 +87,11 @@ export function consoleHostHold(
   if (stored.startsWith("{") && (!Array.isArray(queries) || queries.length === 0)) return noReply
   const sources = Array.isArray(queries)
     ? queries.map((query: unknown, index) => {
-        const { sequence, raw } = (query ?? {}) as { sequence?: unknown; raw?: unknown }
+        const { sequence, raw, match } = (query ?? {}) as { sequence?: unknown; raw?: unknown; match?: unknown }
         if (typeof sequence !== "string" || (raw !== undefined && typeof raw !== "string")) {
           throw new Error(`Run ${run.runId}: ${cell.featureId} query ${index} has no readable sequence and reply`)
         }
-        return replySource(sequence, raw ?? "")
+        return replySource(sequence, raw ?? "", match)
       })
     : [replySource("", stored)]
   if (sources.every((source) => source === "terminal")) {
